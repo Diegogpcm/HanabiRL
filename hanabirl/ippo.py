@@ -4,6 +4,10 @@ Two networks: `mlp` (feed-forward) and `lstm` (recurrent). Both are used through
 `SeqModel.apply(params, carry, obs [T, B, D], resets [T, B], legal [T, B, A]) -> carry, logits, value`; for the
 MLP the carry is a dummy and the time axis is just flattened.
 
+With `other_play` (Hu et al. 2020), every seat sees the game through its own random colour permutation, drawn anew
+each episode (hanabirl/symmetry.py), so the policy cannot rely on arbitrary colour conventions shared with itself.
+Off by default: it uses domain knowledge (that colours are interchangeable) and is kept as a baseline to compare with.
+
 Every seat runs its network on every env step (also when it can only no-op), so the LSTM sees the partner's moves.
 For the LSTM, PPO minibatches are whole env columns (full 128-step sequences, replayed from the rollout's initial
 hidden state); for the MLP they are random sets of transitions.
@@ -23,6 +27,7 @@ from flax.training.train_state import TrainState
 from jaxmarl.wrappers.baselines import LogWrapper
 
 from hanabirl.networks import ActorCritic, ActorCriticLSTM
+from hanabirl.symmetry import ColourSymmetry
 
 
 @dataclass
@@ -45,6 +50,7 @@ class Config:
     hidden_sizes: Tuple[int, ...] = field(default=(512, 512))
     seed: int = 0
     network: str = "mlp"  # mlp | lstm (lstm: embed = hidden_sizes[0], LSTM and heads = hidden_sizes[-1])
+    other_play: bool = False  # each seat sees a random colour permutation per episode
 
     def __post_init__(self):
         assert self.network in ("mlp", "lstm"), self.network
@@ -79,6 +85,7 @@ class RunnerState(NamedTuple):
     carry: Any  # recurrent state, batch [num_agents * num_envs]
     key: jnp.ndarray
     update: jnp.ndarray
+    sigma_inv: jnp.ndarray  # [num_agents * num_envs, num_colors] colour permutation of each seat's view (Other-Play)
 
 
 def make_env(cfg: Config):
@@ -148,6 +155,25 @@ def make_train(cfg: Config):
     assert batch_size % cfg.num_minibatches == 0 and num_columns % cfg.num_minibatches == 0
     minibatch_size = batch_size // cfg.num_minibatches
     model = make_network(cfg, base_env)
+    sym = ColourSymmetry(base_env)
+    num_colors = base_env.num_colors
+
+    def draw_perms(key, n):
+        if not cfg.other_play:
+            return jnp.tile(jnp.arange(num_colors), (n, 1))
+        return jax.vmap(lambda k: jax.random.permutation(k, num_colors))(jax.random.split(key, n))
+
+    def view(obs, legal, sigma_inv):
+        """Real-frame obs [B, D] and legal [B, A] -> each seat's (colour-permuted) view."""
+        if not cfg.other_play:
+            return obs, legal
+        return (jnp.take_along_axis(obs, sym.obs_index(sigma_inv), axis=-1),
+                jnp.take_along_axis(legal, sym.action_index(sigma_inv), axis=-1))
+
+    def real_action(action, sigma_inv):
+        if not cfg.other_play:
+            return action
+        return jnp.take_along_axis(sym.action_index(sigma_inv), action[:, None], axis=-1)[:, 0]
 
     def lr_schedule(count):
         frac = 1.0 - (count // (cfg.num_minibatches * cfg.update_epochs)) / max(cfg.num_updates, 1)
@@ -161,7 +187,7 @@ def make_train(cfg: Config):
         return _batchify(obs, agents), env_state
 
     def init(key) -> RunnerState:
-        key, k_net, k_env = jax.random.split(key, 3)
+        key, k_net, k_env, k_perm = jax.random.split(key, 4)
         params = model.init(k_net)
         tx = optax.chain(
             optax.clip_by_global_norm(cfg.max_grad_norm),
@@ -170,21 +196,24 @@ def make_train(cfg: Config):
         train_state = TrainState.create(apply_fn=model.net.apply, params=params, tx=tx)
         obs, env_state = reset_envs(k_env)
         return RunnerState(train_state, env_state, obs, jnp.ones(num_columns), model.initial_carry(num_columns),
-                           key, jnp.array(0, dtype=jnp.int32))
+                           key, jnp.array(0, dtype=jnp.int32), draw_perms(k_perm, num_columns))
 
     def env_step(carry, _):
-        train_state, env_state, obs, reset, hstate, key = carry
-        key, k_act, k_step = jax.random.split(key, 3)
-        legal = legal_moves(env_state)
+        train_state, env_state, obs, reset, hstate, key, sigma_inv = carry
+        key, k_act, k_step, k_perm = jax.random.split(key, 4)
+        obs, legal = view(obs, legal_moves(env_state), sigma_inv)
         hstate, logits, value = model.apply(train_state.params, hstate, obs[None], reset[None], legal[None])
         logits, value = logits[0], value[0]
         action = jax.random.categorical(k_act, logits)
         log_prob = jnp.take_along_axis(jax.nn.log_softmax(logits), action[:, None], axis=-1)[:, 0]
 
         next_obs, env_state, reward, done, info = jax.vmap(env.step)(
-            jax.random.split(k_step, cfg.num_envs), env_state, _unbatchify(action, agents, cfg.num_envs)
+            jax.random.split(k_step, cfg.num_envs), env_state,
+            _unbatchify(real_action(action, sigma_inv), agents, cfg.num_envs)
         )
         done = _batchify({a: done[a] for a in agents}, agents).astype(jnp.float32)
+        if cfg.other_play:  # a new episode gets new permutations
+            sigma_inv = jnp.where(done[:, None] > 0, draw_perms(k_perm, num_columns), sigma_inv)
         transition = Transition(
             obs=obs,
             legal=legal,
@@ -198,7 +227,7 @@ def make_train(cfg: Config):
             ep_return=info["returned_episode_returns"].T.reshape(-1),  # [E, A] -> agent-major [A * E]
             ep_finished=info["returned_episode"].T.reshape(-1).astype(jnp.float32),
         )
-        return (train_state, env_state, _batchify(next_obs, agents), done, hstate, key), transition
+        return (train_state, env_state, _batchify(next_obs, agents), done, hstate, key, sigma_inv), transition
 
     def gae(traj: Transition, last_value):
         def step(carry, t):
@@ -237,11 +266,13 @@ def make_train(cfg: Config):
 
     def update_step(runner: RunnerState, _):
         carry0 = runner.carry
-        (train_state, env_state, obs, reset, hstate, key), traj = jax.lax.scan(
-            env_step, (runner.train_state, runner.env_state, runner.obs, runner.reset, runner.carry, runner.key),
+        (train_state, env_state, obs, reset, hstate, key, sigma_inv), traj = jax.lax.scan(
+            env_step, (runner.train_state, runner.env_state, runner.obs, runner.reset, runner.carry, runner.key,
+                       runner.sigma_inv),
             None, cfg.num_steps,
         )
-        _, _, last_value = model.apply(train_state.params, hstate, obs[None], reset[None], legal_moves(env_state)[None])
+        obs_v, legal_v = view(obs, legal_moves(env_state), sigma_inv)
+        _, _, last_value = model.apply(train_state.params, hstate, obs_v[None], reset[None], legal_v[None])
         adv, targets = gae(traj, last_value[0])
 
         def epoch(carry, _):
@@ -290,7 +321,7 @@ def make_train(cfg: Config):
             "entropy": losses[3],
             "approx_kl": losses[4],
         }
-        return RunnerState(train_state, env_state, obs, reset, hstate, key, runner.update + 1), metrics
+        return RunnerState(train_state, env_state, obs, reset, hstate, key, runner.update + 1, sigma_inv), metrics
 
     @jax.jit
     def train_chunk(runner: RunnerState):

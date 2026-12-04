@@ -5,14 +5,18 @@ import pytest
 from hanabirl.ippo import Config, make_evaluate, make_train
 
 
-@pytest.mark.parametrize("network,hidden", [("mlp", (32,)), ("lstm", (32, 32))])
-def test_train_chunk_and_eval_run(network, hidden):
+@pytest.mark.parametrize("network,hidden,other_play",
+                         [("mlp", (32,), False), ("lstm", (32, 32), False), ("mlp", (32,), True), ("lstm", (32, 32), True)])
+def test_train_chunk_and_eval_run(network, hidden, other_play):
     cfg = Config(num_envs=8, num_steps=8, total_timesteps=8 * 8 * 4, updates_per_chunk=2,
-                 num_minibatches=2, update_epochs=1, hidden_sizes=hidden, network=network)
+                 num_minibatches=2, update_epochs=1, hidden_sizes=hidden, network=network, other_play=other_play)
     init, train_chunk = make_train(cfg)
     runner = init(jax.random.PRNGKey(0))
     runner, metrics = train_chunk(runner)
     assert int(runner.update) == 2
+    perms = np.asarray(runner.sigma_inv)
+    assert (np.sort(perms, axis=1) == np.arange(5)).all()
+    assert (perms != np.arange(5)).any() == other_play
     assert np.isfinite(np.asarray(metrics["loss"])).all()
 
     scores, finished = make_evaluate(cfg, num_games=4)(runner.train_state.params, jax.random.PRNGKey(1))
@@ -21,12 +25,14 @@ def test_train_chunk_and_eval_run(network, hidden):
     assert np.asarray(finished).all()
 
 
-def test_recurrent_minibatch_replays_rollout():
+@pytest.mark.parametrize("other_play", [False, True])
+def test_recurrent_minibatch_replays_rollout(other_play):
     """With lr=0, the LSTM replayed over the stored sequences must reproduce the rollout's log-probs (KL 0):
     checks hidden-state resets at episode starts and the column minibatching from the rollout's initial state.
     The params are first trained at a high lr so the policy is far from uniform (else any state would pass)."""
     kw = dict(num_envs=8, num_steps=16, updates_per_chunk=5, num_minibatches=4, update_epochs=2,
-              hidden_sizes=(32, 32), network="lstm", ent_coef=0.0)
+              hidden_sizes=(32, 32), network="lstm", ent_coef=0.0,
+              other_play=other_play)
     cfg_a = Config(total_timesteps=8 * 16 * 1000, lr=1e-2, anneal_lr=False, **kw)
     init_a, train_a = make_train(cfg_a)
     runner = init_a(jax.random.PRNGKey(0))

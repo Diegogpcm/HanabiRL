@@ -24,6 +24,21 @@ baselines), GAE, clipped value loss, linear LR annealing. Two networks (`--netwo
 entropy and advantage normalisation only use the transitions where a seat actually chose a move (the seat off-turn
 can only no-op).
 
+`--other-play true` turns on Other-Play (Hu et al., 2020): each seat sees the game through its own random colour
+permutation, drawn again every episode (`hanabirl/symmetry.py`). The policy then cannot use arbitrary colour-specific
+conventions that only a copy of itself would share. It is off by default: it relies on knowing that colours are
+interchangeable (domain knowledge), and is kept as a baseline to compare against.
+
+## Cross-play
+
+Self-play score says nothing about playing with a partner the agent was not trained with. `crossplay.py` pairs
+independently trained runs (every ordered pair, the same decks) and prints the score matrix; the diagonal is
+self-play:
+
+```bash
+python crossplay.py outputs/run-s0 outputs/run-s1 outputs/run-s2 --games 1000
+```
+
 ## Setup
 
 ```bash
