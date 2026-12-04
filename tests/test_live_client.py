@@ -142,3 +142,39 @@ def test_rejoin_mid_game_rebuilds_state(run_dir):
             np.testing.assert_allclose(a.probs, b.probs, rtol=1e-5, atol=1e-6)
             checked += 1
     assert checked == 2
+
+
+def test_stays_in_replay_for_restart(run_dir):
+    """After a game the bot stays in the shared replay (a restart needs every original player there), follows the
+    restart into the new game at the same table, and leaves the replay only when invited to another table."""
+    bot = LiveBot(Policy(run_dir), "localhost", "bot", "pw", secure=False)
+    bot.ws = FakeSocket()
+    bot.on_message(frame("welcome", {"username": "bot", "tables": [], "playingAtTables": []}))
+
+    def start(table):
+        bot.on_message(frame("tableJoined", {"tableId": table, "stage": "justStarted"}))
+        req = bot.ws.sent[-1]
+        assert req["request"] == "gameInitLoad" and req["data"]["tableId"] == table
+        bot.on_message(json.dumps({"reply": req["id"], "data": {
+            "playerNames": ["human", "bot"], "mode": {"type": "playing", "ourPlayerIndex": 1},
+            "options": {"variantRecipe": "r-y-g-b-p"}}}))
+        assert table in bot.games
+
+    start(7)
+    n = len(bot.ws.sent)
+    bot.on_message(frame("gameFinished", {"tableId": 7}))
+    bot.on_message(frame("tableJoined", {"tableId": 7, "stage": "replay"}))
+    assert not [m for m in bot.ws.sent[n:] if m["request"] == "tableUnattend"]
+    start(7)  # the owner restarted: same table, new game
+
+    bot.on_message(frame("gameFinished", {"tableId": 7}))
+    bot.on_message(frame("table", {"tableId": 9, "phase": {"type": "pregame"}, "playerNames": ["human"]}))
+    n = len(bot.ws.sent)
+    bot.on_message(frame("chat", {"kind": {"type": "private", "recipient": "bot",
+                                           "author": {"type": "user", "username": "human"}}, "text": "/join"}))
+    sent = [(m["request"], m["data"].get("tableId")) for m in bot.ws.sent[n:]]
+    assert sent == [("tableUnattend", 7), ("tableJoin", 9)]
+
+    n = len(bot.ws.sent)
+    bot.on_message(frame("tableJoined", {"tableId": 5, "stage": "replay"}))  # some other replay: leave it
+    assert [(m["request"], m["data"]["tableId"]) for m in bot.ws.sent[n:]] == [("tableUnattend", 5)]

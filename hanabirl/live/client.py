@@ -80,6 +80,9 @@ class LiveBot:
         self.allowed = allowed
         self.tables: dict[int, dict] = {}
         self.games: dict[int, Game] = {}
+        # Shared replays of games we just played: we stay in them, because the table's owner can only restart
+        # (play again with the same players) while all the original players are there.
+        self.replays: set[int] = set()
         self.next_id = 1
         self.callbacks = {}
         self.lock = threading.Lock()
@@ -184,6 +187,7 @@ class LiveBot:
 
     def ev_tableRemoved(self, data):
         self.tables.pop(data["tableId"], None)
+        self.replays.discard(data["tableId"])
 
     def ev_chat(self, data):
         kind = data.get("kind", {})
@@ -205,6 +209,9 @@ class LiveBot:
     def join_table_of(self, who: str):
         for table in self.tables.values():
             if table.get("phase", {}).get("type") == "pregame" and who in table.get("playerNames", []):
+                for replay in self.replays:  # moving on to a new table: leave the replays we waited in
+                    self.send("tableUnattend", {"tableId": replay})
+                self.replays.clear()
                 self.send("tableJoin", {"tableId": table["tableId"]})
                 log.info("joining table %s of %s", table["tableId"], who)
                 return
@@ -213,8 +220,10 @@ class LiveBot:
     def ev_tableJoined(self, data):
         table_id, stage = data["tableId"], data.get("stage")
         if stage == "replay":
-            self.send("tableUnattend", {"tableId": table_id})
-        elif stage in ("justStarted", "playing"):
+            if table_id not in self.replays:
+                self.send("tableUnattend", {"tableId": table_id})
+        elif stage in ("justStarted", "playing"):  # also a restart of a replay we stayed in
+            self.replays.discard(table_id)
             self.send("gameInitLoad", {"tableId": table_id}, lambda init: self.game_init(table_id, init))
 
     # ---------- game ----------
@@ -259,7 +268,7 @@ class LiveBot:
 
     def ev_gameFinished(self, data):
         game = self.games.pop(data["tableId"], None)
-        self.send("tableUnattend", {"tableId": data["tableId"]})
+        self.replays.add(data["tableId"])  # stay in the shared replay, so the owner can restart
         if game is not None:
             log.info("game at table %s finished: %s", data["tableId"], game.summary())
 
