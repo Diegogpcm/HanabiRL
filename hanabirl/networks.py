@@ -79,12 +79,15 @@ class ActorCriticLSTM(nn.Module):
         return carry, logits, jnp.squeeze(value, -1)
 
 
-class TransformerCell(nn.Module):
-    """One time step of a causal transformer with a sliding window of memory (Transformer-XL style).
+class WindowedTransformer(nn.Module):
+    """Causal transformer over a sequence of steps, each attending to itself and the previous `window` steps of the
+    same episode (Transformer-XL style), computed for all T steps in parallel.
 
-    The carry holds, for each layer, the layer's input (residual stream) at the last `window` steps, newest last,
-    and which of those steps are valid. The current step attends to the valid past steps and itself; keys get a
-    learned embedding of their age (0 = now). Pre-LayerNorm blocks.
+    The carry is, for each layer, that layer's input (residual stream) at the last `window` steps before the
+    sequence, newest last, and which of them are valid (same episode); it lets a sequence continue the previous one,
+    so stepping one step at a time (T = 1) gives exactly the same outputs as a whole sequence. `resets[t]` marks the
+    first step of a new episode: nothing before it is visible from t on. Keys and values get a learned embedding of
+    the age (t - s, 0 = now). Pre-LayerNorm blocks.
     """
 
     d_model: int
@@ -93,53 +96,52 @@ class TransformerCell(nn.Module):
     window: int
 
     @nn.compact
-    def __call__(self, carry, x):
+    def __call__(self, carry, x, resets):
         cache, valid = carry  # [B, L, W, D], [B, W]
-        B = x.shape[0]
-        hd = self.d_model // self.num_heads
-        age = self.param("age_emb", nn.initializers.normal(0.02), (self.window + 1, self.d_model))
-        mask = jnp.concatenate([valid, jnp.ones((B, 1), bool)], axis=1)  # [B, W + 1], oldest first, now last
+        T, B, D = x.shape
+        W, H = self.window, self.num_heads
+        hd = D // H
+        x = jnp.swapaxes(x, 0, 1)  # [B, T, D]
+        ep = jnp.cumsum(jnp.swapaxes(resets, 0, 1).astype(jnp.int32), axis=1)  # [B, T] episode index in sequence
+        ep_all = jnp.concatenate([jnp.zeros((B, W), jnp.int32), ep], axis=1)  # [B, W + T]; memory is episode 0
+        valid_all = jnp.concatenate([valid, jnp.ones((B, T), bool)], axis=1)
+        pos = jnp.arange(W + T) - W  # position of each token: memory -W..-1, sequence 0..T-1
+        age = jnp.arange(T)[:, None] - pos[None, :]  # [T, W + T]
+        band = (age >= 0) & (age <= W)
+        visible = band[None] & (ep[:, :, None] == ep_all[:, None, :]) & valid_all[:, None, :]  # [B, T, W + T]
+        age_c = jnp.clip(age, 0, W)
+        by_age = jax.nn.one_hot(age_c, W + 1) * band[..., None]  # [T, W + T, W + 1]
+        age_emb = self.param("age_emb", nn.initializers.normal(0.02), (W + 1, D))
+
         h = x
         new_cache = []
         for l in range(self.num_layers):
-            new_cache.append(h)
-            seq = jnp.concatenate([cache[:, l], h[:, None]], axis=1)  # [B, W + 1, D]
+            seq = jnp.concatenate([cache[:, l], h], axis=1)  # [B, W + T, D]
+            new_cache.append(seq[:, -W:])
             hn = nn.LayerNorm(name=f"ln_att_{l}")(h)
-            sn = nn.LayerNorm(name=f"ln_mem_{l}")(seq) + age[::-1][None]  # age of position j is W - j
-            q = nn.Dense(self.d_model, name=f"q_{l}")(hn).reshape(B, self.num_heads, hd)
-            k = nn.Dense(self.d_model, name=f"k_{l}")(sn).reshape(B, -1, self.num_heads, hd)
-            v = nn.Dense(self.d_model, name=f"v_{l}")(sn).reshape(B, -1, self.num_heads, hd)
-            att = jnp.einsum("bhd,bthd->bht", q, k) / np.sqrt(hd)
-            att = jax.nn.softmax(jnp.where(mask[:, None, :], att, -1e9), axis=-1)
-            o = jnp.einsum("bht,bthd->bhd", att, v).reshape(B, self.d_model)
-            h = h + nn.Dense(self.d_model, name=f"o_{l}")(o)
+            sn = nn.LayerNorm(name=f"ln_mem_{l}")(seq)
+            dq, dk, dv = (nn.Dense(D, name=f"{n}_{l}") for n in "qkv")
+            q = dq(hn).reshape(B, T, H, hd)
+            k = dk(sn).reshape(B, W + T, H, hd)
+            v = dv(sn).reshape(B, W + T, H, hd)
+            zero = jnp.zeros((1, D))
+            k_age = (dk(age_emb) - dk(zero)).reshape(W + 1, H, hd)  # linear part only: k(s, t) = k[s] + k_age[t - s]
+            v_age = (dv(age_emb) - dv(zero)).reshape(W + 1, H, hd)
+            scores = jnp.einsum("bthd,bshd->bhts", q, k)
+            s_age = jnp.einsum("bthd,ahd->bhta", q, k_age)  # [B, H, T, W + 1]
+            scores = scores + jnp.take_along_axis(s_age, jnp.broadcast_to(age_c, (B, H, T, W + T)), axis=-1)
+            att = jax.nn.softmax(jnp.where(visible[:, None], scores / np.sqrt(hd), -1e9), axis=-1)
+            o = jnp.einsum("bhts,bshd->bthd", att, v)
+            o = o + jnp.einsum("bhta,ahd->bthd", jnp.einsum("bhts,tsa->bhta", att, by_age), v_age)
+            h = h + nn.Dense(D, name=f"o_{l}")(o.reshape(B, T, D))
             m = nn.LayerNorm(name=f"ln_mlp_{l}")(h)
-            m = nn.Dense(4 * self.d_model, name=f"mlp_in_{l}")(m)
-            h = h + nn.Dense(self.d_model, name=f"mlp_out_{l}")(nn.gelu(m))
-        new_cache = jnp.stack(new_cache, axis=1)  # [B, L, D]
-        cache = jnp.concatenate([cache[:, :, 1:], new_cache[:, :, None]], axis=2)
-        valid = jnp.concatenate([valid[:, 1:], jnp.ones((B, 1), bool)], axis=1)
-        return (cache, valid), nn.LayerNorm(name="ln_out")(h)
+            m = nn.Dense(4 * D, name=f"mlp_in_{l}")(m)
+            h = h + nn.Dense(D, name=f"mlp_out_{l}")(nn.gelu(m))
 
-
-class ScannedTransformer(nn.Module):
-    """TransformerCell scanned over time; the memory is cleared where resets is True."""
-
-    d_model: int
-    num_layers: int
-    num_heads: int
-    window: int
-
-    @partial(nn.scan, variable_broadcast="params", in_axes=0, out_axes=0, split_rngs={"params": False})
-    @nn.compact
-    def __call__(self, carry, inputs):
-        x, resets = inputs
-        cache, valid = carry
-        cache = jnp.where(resets[:, None, None, None], 0.0, cache)
-        valid = jnp.where(resets[:, None], False, valid)
-        # rematerialised: the backward pass recomputes each step's attention instead of storing it (memory)
-        return nn.remat(TransformerCell)(self.d_model, self.num_layers, self.num_heads, self.window, name="cell")(
-            (cache, valid), x)
+        keep = (ep_all[:, -W:] == ep[:, -1:]) & valid_all[:, -W:]  # memory for the next sequence
+        new_cache = jnp.stack(new_cache, axis=1) * keep[:, None, :, None]
+        out = nn.LayerNorm(name="ln_out")(h)
+        return (new_cache, keep), jnp.swapaxes(out, 0, 1)
 
     @staticmethod
     def initialize_carry(batch: int, d_model: int, num_layers: int, window: int):
@@ -161,8 +163,8 @@ class ActorCriticTransformer(nn.Module):
     @nn.compact
     def __call__(self, carry, obs, resets, legal):
         x = nn.Dense(self.d_model, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="embed")(obs)
-        carry, h = ScannedTransformer(self.d_model, self.num_layers, self.num_heads, self.window, name="tf")(
-            carry, (x, resets))
+        carry, h = WindowedTransformer(self.d_model, self.num_layers, self.num_heads, self.window, name="tf")(
+            carry, x, resets)
 
         pi = nn.relu(nn.Dense(self.d_model, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="pi_0")(h))
         logits = nn.Dense(self.num_actions, kernel_init=orthogonal(0.01), bias_init=constant(0.0), name="pi_out")(pi)

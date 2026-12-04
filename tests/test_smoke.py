@@ -83,14 +83,14 @@ def test_transformer_resets_memory_and_attends_within_window():
     matter, and steps inside it must."""
     import jax.numpy as jnp
 
-    from hanabirl.networks import ActorCriticTransformer, ScannedTransformer
+    from hanabirl.networks import ActorCriticTransformer, WindowedTransformer
 
     W = 3
     net = ActorCriticTransformer(num_actions=21, d_model=16, num_layers=2, num_heads=2, window=W)
     rng = np.random.default_rng(0)
     obs = jnp.asarray(rng.normal(size=(8, 3, 658)), jnp.float32)
     legal = jnp.ones((8, 3, 21))
-    carry0 = ScannedTransformer.initialize_carry(3, 16, 2, W)
+    carry0 = WindowedTransformer.initialize_carry(3, 16, 2, W)
     params = net.init(jax.random.PRNGKey(0), carry0, obs, jnp.zeros((8, 3), bool), legal)
     params = jax.tree.map(lambda p: p + 0.3 * jnp.asarray(rng.normal(size=p.shape), p.dtype), params)  # break symmetry
 
@@ -106,3 +106,31 @@ def test_transformer_resets_memory_and_attends_within_window():
     _, logits2, _ = net.apply(params, carry0, obs.at[0].add(1.0), jnp.zeros((8, 3), bool), legal)
     assert not np.allclose(logits[1], logits2[1])
     np.testing.assert_allclose(logits[2 * W + 1:], logits2[2 * W + 1:], rtol=1e-5, atol=1e-6)
+
+
+def test_transformer_whole_sequence_equals_chunks():
+    """Processing a sequence at once must equal processing it in chunks (including single steps) chained through the
+    carry, with episode resets anywhere, including at chunk boundaries."""
+    import jax.numpy as jnp
+
+    from hanabirl.networks import ActorCriticTransformer, WindowedTransformer
+
+    W, T, B = 4, 13, 3
+    net = ActorCriticTransformer(num_actions=21, d_model=16, num_layers=2, num_heads=2, window=W)
+    rng = np.random.default_rng(1)
+    obs = jnp.asarray(rng.normal(size=(T, B, 658)), jnp.float32)
+    legal = jnp.ones((T, B, 21))
+    resets = jnp.asarray(rng.random((T, B)) < 0.15).at[0].set(True).at[6, 2].set(True)
+    carry0 = WindowedTransformer.initialize_carry(B, 16, 2, W)
+    params = net.init(jax.random.PRNGKey(0), carry0, obs, resets, legal)
+    params = jax.tree.map(lambda p: p + 0.3 * jnp.asarray(rng.normal(size=p.shape), p.dtype), params)
+
+    carry_full, logits_full, value_full = net.apply(params, carry0, obs, resets, legal)
+    carry, outs = carry0, []
+    for a, b in [(0, 1), (1, 2), (2, 6), (6, 7), (7, 13)]:
+        carry, lg, v = net.apply(params, carry, obs[a:b], resets[a:b], legal[a:b])
+        outs.append((lg, v))
+    np.testing.assert_allclose(np.concatenate([o[0] for o in outs]), logits_full, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.concatenate([o[1] for o in outs]), value_full, rtol=1e-4, atol=1e-4)
+    for x, y in zip(jax.tree.leaves(carry), jax.tree.leaves(carry_full)):
+        np.testing.assert_allclose(np.asarray(x, np.float32), np.asarray(y, np.float32), rtol=1e-4, atol=1e-4)

@@ -33,7 +33,7 @@ import optax
 from flax.training.train_state import TrainState
 from jaxmarl.wrappers.baselines import LogWrapper
 
-from hanabirl.networks import ActorCritic, ActorCriticLSTM, ActorCriticTransformer, ScannedTransformer
+from hanabirl.networks import ActorCritic, ActorCriticLSTM, ActorCriticTransformer, WindowedTransformer
 from hanabirl.obl import resample_hand
 from hanabirl.symmetry import ColourSymmetry
 
@@ -142,7 +142,7 @@ class SeqModel:
     def initial_carry(self, batch: int):
         if self.transformer:
             d, layers, window = self.carry_shape
-            return ScannedTransformer.initialize_carry(batch, d, layers, window)
+            return WindowedTransformer.initialize_carry(batch, d, layers, window)
         if self.recurrent:
             return (jnp.zeros((batch, self.carry_size)), jnp.zeros((batch, self.carry_size)))
         return jnp.zeros((batch, 0))
