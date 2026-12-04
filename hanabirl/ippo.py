@@ -8,6 +8,12 @@ With `other_play` (Hu et al. 2020), every seat sees the game through its own ran
 each episode (hanabirl/symmetry.py), so the policy cannot rely on arbitrary colour conventions shared with itself.
 Off by default: it uses domain knowledge (that colours are interchangeable) and is kept as a baseline to compare with.
 
+With `obl` (off-belief learning level 1, Hu et al. 2021; hanabirl/obl.py), the games are still played by the
+current policy in both seats, but a move's advantage and value target come from a fictitious branch: the actor's
+hand is redrawn from public knowledge, the move is made, the partner answers with the current policy, and the value
+is read at the actor's next turn (r_t + g r_t+1 + g^2 V). Moves are therefore judged as if the partner's past moves
+carried no conventions. Feed-forward network only for now.
+
 Every seat runs its network on every env step (also when it can only no-op), so the LSTM sees the partner's moves.
 For the LSTM, PPO minibatches are whole env columns (full 128-step sequences, replayed from the rollout's initial
 hidden state); for the MLP they are random sets of transitions.
@@ -27,6 +33,7 @@ from flax.training.train_state import TrainState
 from jaxmarl.wrappers.baselines import LogWrapper
 
 from hanabirl.networks import ActorCritic, ActorCriticLSTM
+from hanabirl.obl import resample_hand
 from hanabirl.symmetry import ColourSymmetry
 
 
@@ -51,9 +58,11 @@ class Config:
     seed: int = 0
     network: str = "mlp"  # mlp | lstm (lstm: embed = hidden_sizes[0], LSTM and heads = hidden_sizes[-1])
     other_play: bool = False  # each seat sees a random colour permutation per episode
+    obl: bool = False  # off-belief learning, level 1 (feed-forward network only)
 
     def __post_init__(self):
         assert self.network in ("mlp", "lstm"), self.network
+        assert not self.obl or (self.network == "mlp" and not self.other_play), "obl: mlp and no other_play for now"
 
     @property
     def num_updates(self) -> int:
@@ -75,6 +84,8 @@ class Transition(NamedTuple):
     done: jnp.ndarray
     ep_return: jnp.ndarray
     ep_finished: jnp.ndarray
+    obl_target: jnp.ndarray  # OBL value target for the acting seat (0 elsewhere, and without obl)
+    obl_ok: jnp.ndarray  # 1 if the fictitious hand was drawn (not the true-hand fallback)
 
 
 class RunnerState(NamedTuple):
@@ -175,6 +186,33 @@ def make_train(cfg: Config):
             return action
         return jnp.take_along_axis(sym.action_index(sigma_inv), action[:, None], axis=-1)[:, 0]
 
+    def obl_targets(params, states, actions, active, key):
+        """Fictitious-branch targets r_t + g r_t+1 + ... + g^N V(actor's next turn), per column [A * E]."""
+        E = cfg.num_envs
+        k_res, k_step, key = jax.random.split(key, 3)
+        fict, ok = jax.vmap(lambda k, st: resample_hand(base_env, k, st))(jax.random.split(k_res, E), states)
+        obs, st, r, d, _ = jax.vmap(base_env.step_env)(jax.random.split(k_step, E), fict, actions)
+        ret, alive, disc = r["__all__"], 1.0 - d["__all__"], cfg.gamma
+        nocarry = model.initial_carry(num_columns)
+        noreset = jnp.zeros((1, num_columns))
+        for _ in range(cfg.num_agents - 1):  # the partners answer with the current policy
+            key, k_act, k_step = jax.random.split(key, 3)
+            legal = _batchify(jax.vmap(base_env.get_legal_moves)(st), agents).astype(jnp.float32)
+            _, logits, _ = model.apply(params, nocarry, _batchify(obs, agents)[None], noreset, legal[None])
+            a = jax.random.categorical(k_act, logits[0])
+            obs, st, r, d, _ = jax.vmap(base_env.step_env)(jax.random.split(k_step, E), st,
+                                                           _unbatchify(a, agents, E))
+            ret = ret + alive * disc * r["__all__"]
+            alive = alive * (1.0 - d["__all__"])
+            disc = disc * cfg.gamma
+        legal = _batchify(jax.vmap(base_env.get_legal_moves)(st), agents).astype(jnp.float32)
+        _, _, value = model.apply(params, nocarry, _batchify(obs, agents)[None], noreset, legal[None])
+        actor = jnp.argmax(active.reshape(cfg.num_agents, E), axis=0)  # [E]
+        v_next = value[0].reshape(cfg.num_agents, E)[actor, jnp.arange(E)]
+        y = ret + alive * disc * v_next
+        cols = jax.nn.one_hot(actor, cfg.num_agents).T  # [A, E]
+        return (cols * y[None]).reshape(-1), jnp.tile(ok.astype(jnp.float32), cfg.num_agents)
+
     def lr_schedule(count):
         frac = 1.0 - (count // (cfg.num_minibatches * cfg.update_epochs)) / max(cfg.num_updates, 1)
         return cfg.lr * jnp.maximum(frac, 0.0)
@@ -200,16 +238,21 @@ def make_train(cfg: Config):
 
     def env_step(carry, _):
         train_state, env_state, obs, reset, hstate, key, sigma_inv = carry
-        key, k_act, k_step, k_perm = jax.random.split(key, 4)
+        key, k_act, k_step, k_perm, k_obl = jax.random.split(key, 5)
         obs, legal = view(obs, legal_moves(env_state), sigma_inv)
         hstate, logits, value = model.apply(train_state.params, hstate, obs[None], reset[None], legal[None])
         logits, value = logits[0], value[0]
         action = jax.random.categorical(k_act, logits)
         log_prob = jnp.take_along_axis(jax.nn.log_softmax(logits), action[:, None], axis=-1)[:, 0]
 
+        env_actions = _unbatchify(real_action(action, sigma_inv), agents, cfg.num_envs)
+        if cfg.obl:
+            obl_target, obl_ok = obl_targets(train_state.params, env_state.env_state, env_actions,
+                                             1.0 - legal[:, noop], k_obl)
+        else:
+            obl_target = obl_ok = jnp.zeros(num_columns)
         next_obs, env_state, reward, done, info = jax.vmap(env.step)(
-            jax.random.split(k_step, cfg.num_envs), env_state,
-            _unbatchify(real_action(action, sigma_inv), agents, cfg.num_envs)
+            jax.random.split(k_step, cfg.num_envs), env_state, env_actions
         )
         done = _batchify({a: done[a] for a in agents}, agents).astype(jnp.float32)
         if cfg.other_play:  # a new episode gets new permutations
@@ -226,6 +269,8 @@ def make_train(cfg: Config):
             done=done,
             ep_return=info["returned_episode_returns"].T.reshape(-1),  # [E, A] -> agent-major [A * E]
             ep_finished=info["returned_episode"].T.reshape(-1).astype(jnp.float32),
+            obl_target=obl_target,
+            obl_ok=obl_ok,
         )
         return (train_state, env_state, _batchify(next_obs, agents), done, hstate, key, sigma_inv), transition
 
@@ -246,11 +291,12 @@ def make_train(cfg: Config):
         log_prob = jnp.take_along_axis(log_probs, mb.action[..., None], axis=-1)[..., 0]
 
         v_clipped = mb.value + jnp.clip(value - mb.value, -cfg.clip_eps, cfg.clip_eps)
-        v_loss = 0.5 * jnp.maximum((value - targets) ** 2, (v_clipped - targets) ** 2).mean()
-
         # Policy terms only over the seats that actually chose a move.
         w = mb.active
         n = jnp.maximum(w.sum(), 1.0)
+        v_err = jnp.maximum((value - targets) ** 2, (v_clipped - targets) ** 2)
+        v_loss = 0.5 * ((v_err * w).sum() / n if cfg.obl else v_err.mean())  # OBL targets exist for actors only
+
         adv_mean = (adv * w).sum() / n
         adv_std = jnp.sqrt((((adv - adv_mean) ** 2) * w).sum() / n)
         adv_n = (adv - adv_mean) / (adv_std + 1e-8)
@@ -273,7 +319,11 @@ def make_train(cfg: Config):
         )
         obs_v, legal_v = view(obs, legal_moves(env_state), sigma_inv)
         _, _, last_value = model.apply(train_state.params, hstate, obs_v[None], reset[None], legal_v[None])
-        adv, targets = gae(traj, last_value[0])
+        if cfg.obl:
+            adv = traj.active * (traj.obl_target - traj.value)
+            targets = jnp.where(traj.active > 0, traj.obl_target, traj.value)
+        else:
+            adv, targets = gae(traj, last_value[0])
 
         def epoch(carry, _):
             train_state, key = carry
@@ -321,6 +371,8 @@ def make_train(cfg: Config):
             "entropy": losses[3],
             "approx_kl": losses[4],
         }
+        if cfg.obl:
+            metrics["obl_accept"] = (traj.obl_ok * traj.active).sum() / jnp.maximum(traj.active.sum(), 1)
         return RunnerState(train_state, env_state, obs, reset, hstate, key, runner.update + 1, sigma_inv), metrics
 
     @jax.jit

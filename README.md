@@ -29,6 +29,13 @@ permutation, drawn again every episode (`hanabirl/symmetry.py`). The policy then
 conventions that only a copy of itself would share. It is off by default: it relies on knowing that colours are
 interchangeable (domain knowledge), and is kept as a baseline to compare against.
 
+`--obl true` turns on off-belief learning, level 1 (Hu et al., 2021; `hanabirl/obl.py`), a general alternative that
+uses no knowledge of the game's symmetries. The games are still played by the current policy in both seats, but each
+move is scored in a fictitious branch: the actor's hand is redrawn from public knowledge only (clues and card
+counting: what a partner playing at random would leave you believing), the move is made, the partner answers, and
+the value is read at the actor's next turn. A move can only pay off through what clues literally reveal, so
+arbitrary conventions are not learned. Feed-forward network only for now; about 1.6x slower than plain self-play.
+
 ## Cross-play
 
 Self-play score says nothing about playing with a partner the agent was not trained with. `crossplay.py` pairs

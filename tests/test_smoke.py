@@ -6,10 +6,14 @@ from hanabirl.ippo import Config, make_evaluate, make_train
 
 
 @pytest.mark.parametrize("network,hidden,other_play",
-                         [("mlp", (32,), False), ("lstm", (32, 32), False), ("mlp", (32,), True), ("lstm", (32, 32), True)])
+                         [("mlp", (32,), False), ("lstm", (32, 32), False), ("mlp", (32,), True), ("lstm", (32, 32), True),
+                          ("mlp", (32,), "obl")])
 def test_train_chunk_and_eval_run(network, hidden, other_play):
+    obl = other_play == "obl"
+    other_play = other_play is True
     cfg = Config(num_envs=8, num_steps=8, total_timesteps=8 * 8 * 4, updates_per_chunk=2,
-                 num_minibatches=2, update_epochs=1, hidden_sizes=hidden, network=network, other_play=other_play)
+                 num_minibatches=2, update_epochs=1, hidden_sizes=hidden, network=network, other_play=other_play,
+                 obl=obl)
     init, train_chunk = make_train(cfg)
     runner = init(jax.random.PRNGKey(0))
     runner, metrics = train_chunk(runner)
@@ -18,6 +22,8 @@ def test_train_chunk_and_eval_run(network, hidden, other_play):
     assert (np.sort(perms, axis=1) == np.arange(5)).all()
     assert (perms != np.arange(5)).any() == other_play
     assert np.isfinite(np.asarray(metrics["loss"])).all()
+    if obl:
+        assert (np.asarray(metrics["obl_accept"]) > 0.9).all()
 
     scores, finished = make_evaluate(cfg, num_games=4)(runner.train_state.params, jax.random.PRNGKey(1))
     scores = np.asarray(scores)
