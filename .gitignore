@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+outputs*/
+logs/
+*.log
+# local, machine-specific notes and cluster scripts (not published)
+CLAUDE.local.md
+local/
+.DS_Store

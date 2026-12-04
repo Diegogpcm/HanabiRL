@@ -1,0 +1,8 @@
+# CPU / macOS: pip install -r requirements.txt
+# NVIDIA GPU (CUDA 12):  pip install -r requirements.txt "jax[cuda12]==0.11.2"
+jax==0.11.2
+jaxmarl==0.2.0
+flax==0.12.12
+optax==0.2.9
+numpy
+pytest

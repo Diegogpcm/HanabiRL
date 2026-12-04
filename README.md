@@ -1,0 +1,54 @@
+# HanabiRL
+
+Reinforcement learning agents for the cooperative card game Hanabi.
+
+## Environment
+
+We use the Hanabi environment from [JaxMARL](https://github.com/FLAIROx/JaxMARL), a pure-JAX reimplementation of
+DeepMind's Hanabi Learning Environment (same observation encoding and action space, standard rules: 5 colours,
+ranks 1-5, 8 hint tokens, 3 lives, losing all lives scores 0). Because the game itself is written in JAX, thousands
+of games are vectorised with `vmap` and the whole rollout + PPO update loop compiles into one XLA program on the GPU,
+which is far faster than stepping a C++ environment from Python.
+
+2-player defaults: 658-dim observation, 21 actions (5 discards, 5 plays, 5 colour hints, 5 rank hints, no-op for the
+seat that is not on turn). Illegal moves are masked in the policy.
+
+## Algorithm
+
+`hanabirl/ippo.py`: IPPO self-play (PPO with one network shared by all seats, à la PureJaxRL / the JaxMARL
+baselines), separate MLP torsos for policy and value, GAE, clipped value loss, linear LR annealing. Policy loss,
+entropy and advantage normalisation only use the transitions where a seat actually chose a move (the seat off-turn
+can only no-op).
+
+## Setup
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt                          # CPU / macOS
+.venv/bin/pip install -r requirements.txt "jax[cuda12]==0.11.2"    # NVIDIA GPU
+.venv/bin/python -m pytest -q tests
+```
+
+## Training
+
+```bash
+# quick smoke run (CPU, seconds)
+python train.py --outdir outputs/smoke --num-envs 64 --num-steps 32 --total-timesteps 40960 \
+    --updates-per-chunk 5 --hidden-sizes 64 64
+
+# full run (GPU)
+python train.py --outdir outputs/ippo-s0 --total-timesteps 10000000000 --seed 0 --max-minutes 2820
+```
+
+All `Config` fields in `hanabirl/ippo.py` are command-line flags (`--num-envs`, `--lr`, `--hidden-sizes 512 512`, ...).
+Each output directory gets:
+
+| file | contents |
+|---|---|
+| `config.json` | the run's config (re-running into the same directory with different flags is refused) |
+| `metrics.jsonl` | per chunk: timesteps, SPS, training episode return, losses, entropy, KL |
+| `eval.jsonl` | greedy self-play over 1000 games: mean score, SEM, perfect-game and bomb rates |
+| `checkpoint.msgpack` | latest params + optimiser state; re-running the same command resumes from it |
+
+`--max-minutes` stops cleanly after a checkpoint, so a long run can be split into several time-limited jobs that
+each run the same command.
