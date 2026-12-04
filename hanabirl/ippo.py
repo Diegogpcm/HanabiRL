@@ -1,6 +1,7 @@
 """Independent PPO (IPPO) self-play for Hanabi on JaxMARL, with a single network shared by all seats.
 
-Two networks: `mlp` (feed-forward) and `lstm` (recurrent). Both are used through one sequence interface,
+Three networks: `mlp` (feed-forward), `lstm` (recurrent) and `transformer` (causal attention over a sliding window of
+past steps, carried like a recurrent state). All are used through one sequence interface,
 `SeqModel.apply(params, carry, obs [T, B, D], resets [T, B], legal [T, B, A]) -> carry, logits, value`; for the
 MLP the carry is a dummy and the time axis is just flattened.
 
@@ -32,7 +33,7 @@ import optax
 from flax.training.train_state import TrainState
 from jaxmarl.wrappers.baselines import LogWrapper
 
-from hanabirl.networks import ActorCritic, ActorCriticLSTM
+from hanabirl.networks import ActorCritic, ActorCriticLSTM, ActorCriticTransformer, ScannedTransformer
 from hanabirl.obl import resample_hand
 from hanabirl.symmetry import ColourSymmetry
 
@@ -56,12 +57,16 @@ class Config:
     max_grad_norm: float = 0.5
     hidden_sizes: Tuple[int, ...] = field(default=(512, 512))
     seed: int = 0
-    network: str = "mlp"  # mlp | lstm (lstm: embed = hidden_sizes[0], LSTM and heads = hidden_sizes[-1])
+    network: str = "mlp"  # mlp | lstm | transformer (lstm: embed = hidden_sizes[0], LSTM and heads = hidden_sizes[-1];
+    #                       transformer: width = hidden_sizes[-1])
+    tf_layers: int = 2  # transformer: blocks
+    tf_heads: int = 4  # transformer: attention heads
+    tf_window: int = 32  # transformer: past steps each step attends to (both seats step every turn)
     other_play: bool = False  # each seat sees a random colour permutation per episode
     obl: bool = False  # off-belief learning, level 1 (feed-forward network only)
 
     def __post_init__(self):
-        assert self.network in ("mlp", "lstm"), self.network
+        assert self.network in ("mlp", "lstm", "transformer"), self.network
         assert not self.obl or (self.network == "mlp" and not self.other_play), "obl: mlp and no other_play for now"
 
     @property
@@ -118,11 +123,16 @@ class SeqModel:
     """Uniform sequence interface over the feed-forward and recurrent networks."""
 
     def __init__(self, cfg: Config, env):
-        self.recurrent = cfg.network == "lstm"
+        self.recurrent = cfg.network in ("lstm", "transformer")
+        self.transformer = cfg.network == "transformer"
         self.num_actions = int(env.num_moves)
         self.obs_size = env.obs_size
         sizes = tuple(cfg.hidden_sizes)
-        if self.recurrent:
+        if self.transformer:
+            self.net = ActorCriticTransformer(self.num_actions, d_model=sizes[-1], num_layers=cfg.tf_layers,
+                                              num_heads=cfg.tf_heads, window=cfg.tf_window)
+            self.carry_shape = (sizes[-1], cfg.tf_layers, cfg.tf_window)
+        elif self.recurrent:
             self.net = ActorCriticLSTM(self.num_actions, embed_size=sizes[0], lstm_size=sizes[-1])
             self.carry_size = sizes[-1]
         else:
@@ -130,6 +140,9 @@ class SeqModel:
             self.carry_size = 0
 
     def initial_carry(self, batch: int):
+        if self.transformer:
+            d, layers, window = self.carry_shape
+            return ScannedTransformer.initialize_carry(batch, d, layers, window)
         if self.recurrent:
             return (jnp.zeros((batch, self.carry_size)), jnp.zeros((batch, self.carry_size)))
         return jnp.zeros((batch, 0))

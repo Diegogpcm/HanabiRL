@@ -77,3 +77,96 @@ class ActorCriticLSTM(nn.Module):
         v = nn.relu(nn.Dense(self.lstm_size, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="v_0")(h))
         value = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0), name="v_out")(v)
         return carry, logits, jnp.squeeze(value, -1)
+
+
+class TransformerCell(nn.Module):
+    """One time step of a causal transformer with a sliding window of memory (Transformer-XL style).
+
+    The carry holds, for each layer, the layer's input (residual stream) at the last `window` steps, newest last,
+    and which of those steps are valid. The current step attends to the valid past steps and itself; keys get a
+    learned embedding of their age (0 = now). Pre-LayerNorm blocks.
+    """
+
+    d_model: int
+    num_layers: int
+    num_heads: int
+    window: int
+
+    @nn.compact
+    def __call__(self, carry, x):
+        cache, valid = carry  # [B, L, W, D], [B, W]
+        B = x.shape[0]
+        hd = self.d_model // self.num_heads
+        age = self.param("age_emb", nn.initializers.normal(0.02), (self.window + 1, self.d_model))
+        mask = jnp.concatenate([valid, jnp.ones((B, 1), bool)], axis=1)  # [B, W + 1], oldest first, now last
+        h = x
+        new_cache = []
+        for l in range(self.num_layers):
+            new_cache.append(h)
+            seq = jnp.concatenate([cache[:, l], h[:, None]], axis=1)  # [B, W + 1, D]
+            hn = nn.LayerNorm(name=f"ln_att_{l}")(h)
+            sn = nn.LayerNorm(name=f"ln_mem_{l}")(seq) + age[::-1][None]  # age of position j is W - j
+            q = nn.Dense(self.d_model, name=f"q_{l}")(hn).reshape(B, self.num_heads, hd)
+            k = nn.Dense(self.d_model, name=f"k_{l}")(sn).reshape(B, -1, self.num_heads, hd)
+            v = nn.Dense(self.d_model, name=f"v_{l}")(sn).reshape(B, -1, self.num_heads, hd)
+            att = jnp.einsum("bhd,bthd->bht", q, k) / np.sqrt(hd)
+            att = jax.nn.softmax(jnp.where(mask[:, None, :], att, -1e9), axis=-1)
+            o = jnp.einsum("bht,bthd->bhd", att, v).reshape(B, self.d_model)
+            h = h + nn.Dense(self.d_model, name=f"o_{l}")(o)
+            m = nn.LayerNorm(name=f"ln_mlp_{l}")(h)
+            m = nn.Dense(4 * self.d_model, name=f"mlp_in_{l}")(m)
+            h = h + nn.Dense(self.d_model, name=f"mlp_out_{l}")(nn.gelu(m))
+        new_cache = jnp.stack(new_cache, axis=1)  # [B, L, D]
+        cache = jnp.concatenate([cache[:, :, 1:], new_cache[:, :, None]], axis=2)
+        valid = jnp.concatenate([valid[:, 1:], jnp.ones((B, 1), bool)], axis=1)
+        return (cache, valid), nn.LayerNorm(name="ln_out")(h)
+
+
+class ScannedTransformer(nn.Module):
+    """TransformerCell scanned over time; the memory is cleared where resets is True."""
+
+    d_model: int
+    num_layers: int
+    num_heads: int
+    window: int
+
+    @partial(nn.scan, variable_broadcast="params", in_axes=0, out_axes=0, split_rngs={"params": False})
+    @nn.compact
+    def __call__(self, carry, inputs):
+        x, resets = inputs
+        cache, valid = carry
+        cache = jnp.where(resets[:, None, None, None], 0.0, cache)
+        valid = jnp.where(resets[:, None], False, valid)
+        return TransformerCell(self.d_model, self.num_layers, self.num_heads, self.window, name="cell")(
+            (cache, valid), x)
+
+    @staticmethod
+    def initialize_carry(batch: int, d_model: int, num_layers: int, window: int):
+        return (jnp.zeros((batch, num_layers, window, d_model)), jnp.zeros((batch, window), bool))
+
+
+class ActorCriticTransformer(nn.Module):
+    """obs -> Dense -> causal windowed transformer over the game's steps -> separate actor / critic heads.
+
+    Same interface as ActorCriticLSTM: carry, obs [T, B, D], resets [T, B], legal [T, B, A] -> carry, logits, value.
+    """
+
+    num_actions: int
+    d_model: int = 256
+    num_layers: int = 2
+    num_heads: int = 4
+    window: int = 32
+
+    @nn.compact
+    def __call__(self, carry, obs, resets, legal):
+        x = nn.Dense(self.d_model, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="embed")(obs)
+        carry, h = ScannedTransformer(self.d_model, self.num_layers, self.num_heads, self.window, name="tf")(
+            carry, (x, resets))
+
+        pi = nn.relu(nn.Dense(self.d_model, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="pi_0")(h))
+        logits = nn.Dense(self.num_actions, kernel_init=orthogonal(0.01), bias_init=constant(0.0), name="pi_out")(pi)
+        logits = jnp.where(legal.astype(bool), logits, -1e10)
+
+        v = nn.relu(nn.Dense(self.d_model, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="v_0")(h))
+        value = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0), name="v_out")(v)
+        return carry, logits, jnp.squeeze(value, -1)
