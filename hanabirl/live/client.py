@@ -3,7 +3,7 @@
     python play_live.py --run outputs/<run>            # credentials from HANABI_USERNAME / HANABI_PASSWORD or .env
 
 Then, on the site: create a 2-player table (No Variant, no special options), and send the bot a private message
-`/join` (in the lobby chat: `/msg <bot name> /join`). Start the game; the bot plays its turns.
+`/join` (in the lobby chat: `/pm <bot name> /join`). Start the game; the bot plays its turns.
 
 Protocol notes come from the site's server source (server/protocol/src in hanabi-live): every frame is JSON; our
 requests are {"id", "request", "data"}, the server answers {"reply": id, "data" | "error"} and also sends
@@ -50,6 +50,17 @@ class Game:
         self.mirror = GameMirror(len(player_names), our_index)
         self.broken = False
         self.acted_turn = -1
+        self.end_condition = None
+
+    def summary(self) -> str:
+        st = self.mirror.state
+        if st is None:
+            return "no moves"
+        score = int(st.fireworks.sum())
+        lives = int(st.life_tokens.sum())
+        result = 0 if lives == 0 else score
+        return (f"score {result}/25 (fireworks {score}, lives left {lives}), {self.mirror.turns} turns, "
+                f"end: {self.end_condition}")
 
 
 class LiveBot:
@@ -225,13 +236,19 @@ class LiveBot:
         game = self.games.pop(data["tableId"], None)
         self.send("tableUnattend", {"tableId": data["tableId"]})
         if game is not None:
-            log.info("game at table %s finished after %d turns", data["tableId"], game.mirror.turns)
+            log.info("game at table %s finished: %s", data["tableId"], game.summary())
 
     def apply(self, game: Game, events: list[dict]):
         if game.broken:
             return
         try:
-            game.mirror.apply_events(events)
+            for ev in events:
+                game.mirror.apply_event(ev)
+                if ev["type"] == "misplay":
+                    who = game.players[ev["playerIndex"]]
+                    log.info("%s misplayed (strike)", who)
+                elif ev["type"] == "gameOver":
+                    game.end_condition = ev.get("endCondition")
         except MirrorError as e:
             self.fail(game, e)
 

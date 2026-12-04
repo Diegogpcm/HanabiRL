@@ -64,7 +64,7 @@ python play_live.py --run outputs/<run> --allow <your username> --create-account
 ```
 
 On the site, create a table for 2 players with No Variant and no special options, then send the bot a private
-message `/join` (`/msg <bot account> /join` in the lobby chat) and start the game. The bot logs each move it makes
+message `/join` (`/pm <bot account> /join` in the lobby chat) and start the game. The bot logs each move it makes
 with its top alternatives; `--sample` samples moves instead of playing the most likely one.
 
 How it works (`hanabirl/live/`): the client keeps a copy of the site's game in the JaxMARL environment and replays
