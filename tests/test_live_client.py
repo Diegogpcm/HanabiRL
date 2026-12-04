@@ -106,3 +106,39 @@ def test_bot_plays_a_full_game(run_dir, viewer, seed):
             bot_moves += 1
     assert not bot.games[table].broken
     assert bot_moves >= 3
+
+
+def test_rejoin_mid_game_rebuilds_state(run_dir):
+    """After a reconnect the server sends the whole history in one gameState: the rebuilt bot must be in the same
+    position, with the same policy memory, as a bot that saw the game turn by turn."""
+    env = jaxmarl.make("hanabi", num_agents=2)
+    rng = np.random.default_rng(5)
+
+    def new_bot():
+        bot = LiveBot(Policy(run_dir), "localhost", "bot", "pw", secure=False)
+        bot.ws = FakeSocket()
+        bot.on_message(frame("welcome", {"username": "bot", "tables": [], "playingAtTables": [7]}))
+        bot.on_message(frame("tableJoined", {"tableId": 7, "stage": "playing"}))
+        req = bot.ws.sent[-1]
+        bot.on_message(json.dumps({"reply": req["id"], "data": {
+            "playerNames": ["human", "bot"], "mode": {"type": "playing", "ourPlayerIndex": 1},
+            "options": {"variantRecipe": "r-y-g-b-p"}}}))
+        return bot
+
+    live = new_bot()
+    history, checked = [], 0
+    def no_play(seat, obs, legal):  # clues and discards only: a long game
+        idx = np.flatnonzero(legal)
+        return int(rng.choice(idx[(idx < 5) | (idx >= 10)]))
+
+    for i, step in enumerate(simulate(env, 1, no_play, jax.random.PRNGKey(5))):
+        history += step["events"]
+        live.on_message(frame("gameState" if i == 0 else "gameEvent", {"tableId": 7, "events": step["events"]}))
+        if i in (6, 40):
+            rejoined = new_bot()
+            rejoined.on_message(frame("gameState", {"tableId": 7, "events": list(history)}))
+            a, b = live.games[7], rejoined.games[7]
+            assert a.mirror.hands == b.mirror.hands and a.mirror.turns == b.mirror.turns
+            np.testing.assert_allclose(a.probs, b.probs, rtol=1e-5, atol=1e-6)
+            checked += 1
+    assert checked == 2

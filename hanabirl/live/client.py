@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 import requests
@@ -97,9 +98,30 @@ class LiveBot:
             raise SystemExit("login returned no session cookie")
         return "; ".join(f"{k}={v}" for k, v in resp.cookies.items())
 
-    def run(self):
+    def run(self, retry_delays=(10, 30, 60, 120, 300)):
+        """Connect and play until interrupted. After a disconnect (e.g. server maintenance) log in again; the
+        server's welcome lists the games we are still seated at, and their full history is replayed."""
+        failures = 0
+        while True:
+            started = time.time()
+            try:
+                self.connect_once()
+            except KeyboardInterrupt:
+                raise
+            except (requests.RequestException, SystemExit) as e:
+                log.error("connection attempt failed: %s", e)
+            if time.time() - started > 300:  # it had been up for a while: start the backoff again
+                failures = 0
+            delay = retry_delays[min(failures, len(retry_delays) - 1)]
+            failures += 1
+            log.info("reconnecting in %d s", delay)
+            time.sleep(delay)
+
+    def connect_once(self):
         cookie = self.login_cookie()
         log.info("logged in as %s", self.username)
+        self.callbacks.clear()
+        self.games.clear()  # rebuilt from the full event history when we re-attend
         self.ws = websocket.WebSocketApp(
             f"{self.wsp}://{self.host}/ws?client=bot",
             cookie=cookie,
