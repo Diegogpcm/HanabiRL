@@ -44,8 +44,11 @@ def describe(mirror: GameMirror, action: int) -> str:
 
 
 class Game:
-    def __init__(self, table_id: int, player_names: list[str], our_index: int):
+    def __init__(self, table_id: int, player_names: list[str], our_index: int, policy_state=None):
         self.table_id = table_id
+        self.policy_state = policy_state
+        self.probs = None
+        self.fed_turn = -1
         self.players = player_names
         self.mirror = GameMirror(len(player_names), our_index)
         self.broken = False
@@ -207,7 +210,7 @@ class LiveBot:
         if opts.get("variantRecipe", SUPPORTED_VARIANT) != SUPPORTED_VARIANT:
             problems.append(f"only No Variant is supported (table: {opts.get('variantRecipe')})")
         problems += [f"option {o} is not supported" for o in UNSUPPORTED_OPTIONS if opts.get(o)]
-        game = Game(table_id, names, mode["ourPlayerIndex"])
+        game = Game(table_id, names, mode["ourPlayerIndex"], self.policy.initial_state())
         self.games[table_id] = game
         if problems:
             game.broken = True
@@ -243,14 +246,27 @@ class LiveBot:
             return
         try:
             for ev in events:
+                if ev["type"] != "draw" or game.mirror.state is not None:
+                    game.mirror.start()  # the deal is over: the policy sees the opening position first
+                    self.sync_policy(game)
                 game.mirror.apply_event(ev)
-                if ev["type"] == "misplay":
-                    who = game.players[ev["playerIndex"]]
-                    log.info("%s misplayed (strike)", who)
+                if ev["type"] == "turn":
+                    self.sync_policy(game)
+                elif ev["type"] == "misplay":
+                    log.info("%s misplayed (strike)", game.players[ev["playerIndex"]])
                 elif ev["type"] == "gameOver":
                     game.end_condition = ev.get("endCondition")
         except MirrorError as e:
             self.fail(game, e)
+
+    def sync_policy(self, game: Game):
+        """Feed the policy the current position once per turn (every turn, like in training)."""
+        m = game.mirror
+        if m.state is None or m.finished or game.fed_turn == m.turns:
+            return
+        obs, legal = m.observation()
+        game.policy_state, game.probs = self.policy.step(game.policy_state, obs, legal, first=game.fed_turn < 0)
+        game.fed_turn = m.turns
 
     def fail(self, game: Game, err: Exception):
         game.broken = True
@@ -265,9 +281,9 @@ class LiveBot:
         try:
             if not game.mirror.our_turn() or game.acted_turn == game.mirror.turns:
                 return
-            obs, legal = game.mirror.observation()
-            probs = self.policy.probabilities(obs, legal)
-            action = self.policy.act(obs, legal)
+            self.sync_policy(game)
+            probs = game.probs
+            action = self.policy.choose(probs)
             site_action = game.mirror.to_site_action(action)
         except MirrorError as e:
             self.fail(game, e)

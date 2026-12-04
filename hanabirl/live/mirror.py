@@ -74,6 +74,10 @@ class GameMirror:
 
     # ---------- initial deal ----------
 
+    def start(self) -> None:
+        """Build the mirrored state once the initial deal is complete (called automatically by later events)."""
+        self._initialize()
+
     def _initialize(self):
         if self.state is not None:
             return

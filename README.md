@@ -16,7 +16,11 @@ seat that is not on turn). Illegal moves are masked in the policy.
 ## Algorithm
 
 `hanabirl/ippo.py`: IPPO self-play (PPO with one network shared by all seats, à la PureJaxRL / the JaxMARL
-baselines), separate MLP torsos for policy and value, GAE, clipped value loss, linear LR annealing. Policy loss,
+baselines), GAE, clipped value loss, linear LR annealing. Two networks (`--network`):
+- `mlp` (default): separate MLP torsos for policy and value (`--hidden-sizes 512 512`).
+- `lstm`: Dense embedding -> LSTM -> separate policy / value heads (`--hidden-sizes <embed> <lstm>`). Every seat
+  steps its LSTM on every turn, so it remembers the partner's moves; PPO replays whole 128-step sequences from the
+  rollout's hidden state, resetting it at episode starts. Policy loss,
 entropy and advantage normalisation only use the transitions where a seat actually chose a move (the seat off-turn
 can only no-op).
 

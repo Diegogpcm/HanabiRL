@@ -51,6 +51,7 @@ def main():
     if cfg_path.exists():
         saved = json.loads(cfg_path.read_text())
         saved["hidden_sizes"] = tuple(saved["hidden_sizes"])
+        saved = Config(**saved).to_dict()  # fields added since the run started take their defaults
         if saved != cfg.to_dict():
             raise SystemExit(f"{cfg_path} differs from the given arguments; use a new --outdir.\nsaved: {saved}")
     else:

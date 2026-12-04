@@ -1,31 +1,42 @@
-"""Drive LiveBot with simulated server frames and check the moves it sends."""
+"""Drive LiveBot with simulated server frames and check the moves it sends.
+
+The bot's policy runs on the mirrored observations; a reference copy of the same policy runs on the environment's
+own observations. Their move probabilities must agree at every bot turn (this also checks that a recurrent policy
+is fed every turn, like in training).
+"""
 
 import json
-from types import SimpleNamespace
+from pathlib import Path
 
 import jax
 import numpy as np
 import pytest
+from flax import serialization
 
 import jaxmarl
+from hanabirl.ippo import Config, make_train
 from hanabirl.live.client import LiveBot
 from hanabirl.live.sim import simulate
+from hanabirl.policy import Policy
 
 
-class FixedPolicy:
-    """Deterministic stand-in for a trained policy: a fixed random linear score over legal moves."""
+def make_run(dirpath: Path, network: str) -> Path:
+    """A briefly trained tiny policy, saved like train.py does."""
+    cfg = Config(num_envs=8, num_steps=8, total_timesteps=8 * 8 * 2, updates_per_chunk=2, num_minibatches=2,
+                 update_epochs=1, hidden_sizes=(32, 32), network=network)
+    init, train_chunk = make_train(cfg)
+    runner, _ = train_chunk(init(jax.random.PRNGKey(0)))
+    dirpath.mkdir(parents=True)
+    (dirpath / "config.json").write_text(json.dumps(cfg.to_dict()))
+    ts = runner.train_state
+    (dirpath / "checkpoint.msgpack").write_bytes(serialization.to_bytes(
+        {"params": ts.params, "opt_state": ts.opt_state, "step": ts.step, "update": runner.update, "key": runner.key}))
+    return dirpath
 
-    def __init__(self, obs_dim, num_moves, seed=0):
-        self.w = np.random.default_rng(seed).normal(size=(obs_dim, num_moves))
-        self.cfg = SimpleNamespace(num_agents=2)
 
-    def probabilities(self, obs, legal):
-        z = np.where(legal > 0, obs @ self.w, -np.inf)
-        p = np.exp(z - z.max())
-        return p / p.sum()
-
-    def act(self, obs, legal):
-        return int(np.argmax(self.probabilities(obs, legal)))
+@pytest.fixture(scope="module", params=["mlp", "lstm"])
+def run_dir(request, tmp_path_factory):
+    return make_run(tmp_path_factory.mktemp("runs") / request.param, request.param)
 
 
 class FakeSocket:
@@ -40,10 +51,13 @@ def frame(event, data):
     return json.dumps({"event": event, "data": data})
 
 
-@pytest.mark.parametrize("viewer", [0, 1])
-def test_bot_plays_a_full_game(viewer):
+@pytest.mark.parametrize("viewer,seed", [(0, 3), (1, 4)])
+def test_bot_plays_a_full_game(run_dir, viewer, seed):
     env = jaxmarl.make("hanabi", num_agents=2)
-    policy = FixedPolicy(env.obs_size, int(env.num_moves))
+    policy = Policy(run_dir)
+    reference = Policy(run_dir)
+    ref_state = reference.initial_state()
+    rng = np.random.default_rng(seed)
     table = 7
     bot = LiveBot(policy, "localhost", "bot", "pw", secure=False)
     bot.ws = FakeSocket()
@@ -52,17 +66,21 @@ def test_bot_plays_a_full_game(viewer):
     bot.on_message(frame("tableJoined", {"tableId": table, "stage": "justStarted"}))
     req = bot.ws.sent[-1]
     assert req["request"] == "gameInitLoad"
+    names = ["human", "bot"] if viewer == 1 else ["bot", "human"]
     bot.on_message(json.dumps({"reply": req["id"], "data": {
-        "playerNames": ["human", "bot"] if viewer == 1 else ["bot", "human"], "mode": {"type": "playing", "ourPlayerIndex": viewer},
+        "playerNames": names, "mode": {"type": "playing", "ourPlayerIndex": viewer},
         "options": {"variantRecipe": "r-y-g-b-p"}}}))
     assert bot.ws.sent[-1]["request"] == "gameStateLoad"
 
-    def choose(seat, obs, legal):
-        return policy.act(obs, legal) if seat == viewer else int(np.random.default_rng(seat).choice(np.flatnonzero(legal)))
+    ref = {}
 
-    bot_moves = 0
-    expected = None
-    for i, step in enumerate(simulate(env, viewer, choose, jax.random.PRNGKey(3))):
+    def choose(seat, obs, legal):
+        if seat == viewer:
+            return int(np.argmax(ref["probs"]))
+        return int(rng.choice(np.flatnonzero(legal)))
+
+    bot_moves, expected = 0, None
+    for i, step in enumerate(simulate(env, viewer, choose, jax.random.PRNGKey(seed))):
         if expected is not None:  # the bot's move from the previous turn must be the one the game then made
             ev = step["events"][0]
             assert step["actor"] == viewer
@@ -73,14 +91,17 @@ def test_bot_plays_a_full_game(viewer):
                 assert ev["order"] == expected["order"]
                 assert ev["type"] == expected["type"] or (expected["type"] == "play" and ev["type"] == "misplay")
             expected = None
+        # reference policy on the env's own observation, fed every turn
+        if not step["events"][-1].get("type") == "turn" or "currentPlayerIndex" in step["events"][-1]:
+            ref_state, ref["probs"] = reference.step(ref_state, step["obs"], step["legal"], first=(i == 0))
+
         n_sent = len(bot.ws.sent)
-        if i == 0:
-            bot.on_message(frame("gameState", {"tableId": table, "events": step["events"]}))
-        else:
-            bot.on_message(frame("gameEvent", {"tableId": table, "events": step["events"]}))
+        name = "gameState" if i == 0 else "gameEvent"
+        bot.on_message(frame(name, {"tableId": table, "events": step["events"]}))
         actions = [m for m in bot.ws.sent[n_sent:] if m["request"] == "playerAction"]
         assert len(actions) <= 1
         if actions:
+            np.testing.assert_allclose(bot.games[table].probs, ref["probs"], rtol=1e-5, atol=1e-6)
             expected = actions[0]["data"]["action"]
             bot_moves += 1
     assert not bot.games[table].broken

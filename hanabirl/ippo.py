@@ -1,5 +1,13 @@
 """Independent PPO (IPPO) self-play for Hanabi on JaxMARL, with a single network shared by all seats.
 
+Two networks: `mlp` (feed-forward) and `lstm` (recurrent). Both are used through one sequence interface,
+`SeqModel.apply(params, carry, obs [T, B, D], resets [T, B], legal [T, B, A]) -> carry, logits, value`; for the
+MLP the carry is a dummy and the time axis is just flattened.
+
+Every seat runs its network on every env step (also when it can only no-op), so the LSTM sees the partner's moves.
+For the LSTM, PPO minibatches are whole env columns (full 128-step sequences, replayed from the rollout's initial
+hidden state); for the MLP they are random sets of transitions.
+
 The whole rollout + update loop is jitted; training is run in chunks of `updates_per_chunk` PPO updates so the
 caller can log and checkpoint between chunks.
 """
@@ -14,7 +22,7 @@ import optax
 from flax.training.train_state import TrainState
 from jaxmarl.wrappers.baselines import LogWrapper
 
-from hanabirl.networks import ActorCritic
+from hanabirl.networks import ActorCritic, ActorCriticLSTM
 
 
 @dataclass
@@ -36,6 +44,10 @@ class Config:
     max_grad_norm: float = 0.5
     hidden_sizes: Tuple[int, ...] = field(default=(512, 512))
     seed: int = 0
+    network: str = "mlp"  # mlp | lstm (lstm: embed = hidden_sizes[0], LSTM and heads = hidden_sizes[-1])
+
+    def __post_init__(self):
+        assert self.network in ("mlp", "lstm"), self.network
 
     @property
     def num_updates(self) -> int:
@@ -48,6 +60,7 @@ class Config:
 class Transition(NamedTuple):
     obs: jnp.ndarray
     legal: jnp.ndarray
+    reset: jnp.ndarray  # 1 if obs is the first of a new episode (recurrent state starts from zero)
     active: jnp.ndarray  # 1 if this seat was the one acting (its only legal move is not the forced no-op)
     action: jnp.ndarray
     log_prob: jnp.ndarray
@@ -62,6 +75,8 @@ class RunnerState(NamedTuple):
     train_state: TrainState
     env_state: Any
     obs: jnp.ndarray  # [num_agents * num_envs, obs_dim]
+    reset: jnp.ndarray  # [num_agents * num_envs]
+    carry: Any  # recurrent state, batch [num_agents * num_envs]
     key: jnp.ndarray
     update: jnp.ndarray
 
@@ -81,8 +96,44 @@ def _unbatchify(x: jnp.ndarray, agents, num_envs: int) -> dict:
     return {a: x[i] for i, a in enumerate(agents)}
 
 
-def make_network(cfg: Config, env) -> ActorCritic:
-    return ActorCritic(num_actions=int(env.num_moves), hidden_sizes=tuple(cfg.hidden_sizes))
+class SeqModel:
+    """Uniform sequence interface over the feed-forward and recurrent networks."""
+
+    def __init__(self, cfg: Config, env):
+        self.recurrent = cfg.network == "lstm"
+        self.num_actions = int(env.num_moves)
+        self.obs_size = env.obs_size
+        sizes = tuple(cfg.hidden_sizes)
+        if self.recurrent:
+            self.net = ActorCriticLSTM(self.num_actions, embed_size=sizes[0], lstm_size=sizes[-1])
+            self.carry_size = sizes[-1]
+        else:
+            self.net = ActorCritic(num_actions=self.num_actions, hidden_sizes=sizes)
+            self.carry_size = 0
+
+    def initial_carry(self, batch: int):
+        if self.recurrent:
+            return (jnp.zeros((batch, self.carry_size)), jnp.zeros((batch, self.carry_size)))
+        return jnp.zeros((batch, 0))
+
+    def init(self, key):
+        obs = jnp.zeros((1, 1, self.obs_size))
+        legal = jnp.ones((1, 1, self.num_actions))
+        if self.recurrent:
+            return self.net.init(key, self.initial_carry(1), obs, jnp.ones((1, 1), dtype=bool), legal)
+        return self.net.init(key, obs[0], legal[0])
+
+    def apply(self, params, carry, obs, resets, legal):
+        if self.recurrent:
+            return self.net.apply(params, carry, obs, resets.astype(bool), legal)
+        lead = obs.shape[:2]
+        logits, value = self.net.apply(params, obs.reshape((-1,) + obs.shape[2:]),
+                                       legal.reshape((-1,) + legal.shape[2:]))
+        return carry, logits.reshape(lead + logits.shape[1:]), value.reshape(lead)
+
+
+def make_network(cfg: Config, env) -> SeqModel:
+    return SeqModel(cfg, env)
 
 
 def make_train(cfg: Config):
@@ -92,10 +143,11 @@ def make_train(cfg: Config):
     agents = base_env.agents
     num_actions = int(base_env.num_moves)
     noop = num_actions - 1
-    batch_size = cfg.num_steps * cfg.num_envs * cfg.num_agents
-    assert batch_size % cfg.num_minibatches == 0
+    num_columns = cfg.num_envs * cfg.num_agents
+    batch_size = cfg.num_steps * num_columns
+    assert batch_size % cfg.num_minibatches == 0 and num_columns % cfg.num_minibatches == 0
     minibatch_size = batch_size // cfg.num_minibatches
-    network = make_network(cfg, base_env)
+    model = make_network(cfg, base_env)
 
     def lr_schedule(count):
         frac = 1.0 - (count // (cfg.num_minibatches * cfg.update_epochs)) / max(cfg.num_updates, 1)
@@ -110,41 +162,43 @@ def make_train(cfg: Config):
 
     def init(key) -> RunnerState:
         key, k_net, k_env = jax.random.split(key, 3)
-        dummy_obs = jnp.zeros((1, base_env.obs_size))
-        dummy_legal = jnp.ones((1, num_actions))
-        params = network.init(k_net, dummy_obs, dummy_legal)
+        params = model.init(k_net)
         tx = optax.chain(
             optax.clip_by_global_norm(cfg.max_grad_norm),
             optax.adam(lr_schedule if cfg.anneal_lr else cfg.lr, eps=1e-5),
         )
-        train_state = TrainState.create(apply_fn=network.apply, params=params, tx=tx)
+        train_state = TrainState.create(apply_fn=model.net.apply, params=params, tx=tx)
         obs, env_state = reset_envs(k_env)
-        return RunnerState(train_state, env_state, obs, key, jnp.array(0, dtype=jnp.int32))
+        return RunnerState(train_state, env_state, obs, jnp.ones(num_columns), model.initial_carry(num_columns),
+                           key, jnp.array(0, dtype=jnp.int32))
 
     def env_step(carry, _):
-        train_state, env_state, obs, key = carry
+        train_state, env_state, obs, reset, hstate, key = carry
         key, k_act, k_step = jax.random.split(key, 3)
         legal = legal_moves(env_state)
-        logits, value = network.apply(train_state.params, obs, legal)
+        hstate, logits, value = model.apply(train_state.params, hstate, obs[None], reset[None], legal[None])
+        logits, value = logits[0], value[0]
         action = jax.random.categorical(k_act, logits)
         log_prob = jnp.take_along_axis(jax.nn.log_softmax(logits), action[:, None], axis=-1)[:, 0]
 
         next_obs, env_state, reward, done, info = jax.vmap(env.step)(
             jax.random.split(k_step, cfg.num_envs), env_state, _unbatchify(action, agents, cfg.num_envs)
         )
+        done = _batchify({a: done[a] for a in agents}, agents).astype(jnp.float32)
         transition = Transition(
             obs=obs,
             legal=legal,
+            reset=reset,
             active=1.0 - legal[:, noop],
             action=action,
             log_prob=log_prob,
             value=value,
             reward=_batchify(reward, agents),
-            done=_batchify({a: done[a] for a in agents}, agents).astype(jnp.float32),
+            done=done,
             ep_return=info["returned_episode_returns"].T.reshape(-1),  # [E, A] -> agent-major [A * E]
             ep_finished=info["returned_episode"].T.reshape(-1).astype(jnp.float32),
         )
-        return (train_state, env_state, _batchify(next_obs, agents), key), transition
+        return (train_state, env_state, _batchify(next_obs, agents), done, hstate, key), transition
 
     def gae(traj: Transition, last_value):
         def step(carry, t):
@@ -156,10 +210,11 @@ def make_train(cfg: Config):
         _, adv = jax.lax.scan(step, (jnp.zeros_like(last_value), last_value), traj, reverse=True)
         return adv, adv + traj.value
 
-    def loss_fn(params, mb: Transition, adv, targets):
-        logits, value = network.apply(params, mb.obs, mb.legal)
+    def loss_fn(params, carry0, mb: Transition, adv, targets):
+        """mb fields are [T, b, ...] (T = 1 for the MLP's random minibatches)."""
+        _, logits, value = model.apply(params, carry0, mb.obs, mb.reset, mb.legal)
         log_probs = jax.nn.log_softmax(logits)
-        log_prob = jnp.take_along_axis(log_probs, mb.action[:, None], axis=-1)[:, 0]
+        log_prob = jnp.take_along_axis(log_probs, mb.action[..., None], axis=-1)[..., 0]
 
         v_clipped = mb.value + jnp.clip(value - mb.value, -cfg.clip_eps, cfg.clip_eps)
         v_loss = 0.5 * jnp.maximum((value - targets) ** 2, (v_clipped - targets) ** 2).mean()
@@ -181,28 +236,46 @@ def make_train(cfg: Config):
         return total, (pg_loss, v_loss, entropy, approx_kl)
 
     def update_step(runner: RunnerState, _):
-        (train_state, env_state, obs, key), traj = jax.lax.scan(
-            env_step, (runner.train_state, runner.env_state, runner.obs, runner.key), None, cfg.num_steps
+        carry0 = runner.carry
+        (train_state, env_state, obs, reset, hstate, key), traj = jax.lax.scan(
+            env_step, (runner.train_state, runner.env_state, runner.obs, runner.reset, runner.carry, runner.key),
+            None, cfg.num_steps,
         )
-        _, last_value = network.apply(train_state.params, obs, legal_moves(env_state))
-        adv, targets = gae(traj, last_value)
+        _, _, last_value = model.apply(train_state.params, hstate, obs[None], reset[None], legal_moves(env_state)[None])
+        adv, targets = gae(traj, last_value[0])
 
         def epoch(carry, _):
             train_state, key = carry
             key, k_perm = jax.random.split(key)
-            perm = jax.random.permutation(k_perm, batch_size)
-            flat = jax.tree.map(lambda x: x.reshape((batch_size,) + x.shape[2:]), (traj, adv, targets))
-            mbs = jax.tree.map(
-                lambda x: jnp.take(x, perm, axis=0).reshape((cfg.num_minibatches, minibatch_size) + x.shape[1:]),
-                flat,
-            )
+            if model.recurrent:
+                # minibatches of whole columns: [T, B, ...] -> [M, T, B / M, ...]
+                perm = jax.random.permutation(k_perm, num_columns)
+                cols = num_columns // cfg.num_minibatches
+
+                def split_cols(x):
+                    x = jnp.take(x, perm, axis=1)
+                    x = x.reshape((x.shape[0], cfg.num_minibatches, cols) + x.shape[2:])
+                    return jnp.swapaxes(x, 0, 1)
+
+                mbs = jax.tree.map(split_cols, (traj, adv, targets))
+                c0 = jax.tree.map(
+                    lambda x: jnp.take(x, perm, axis=0).reshape((cfg.num_minibatches, cols) + x.shape[1:]), carry0)
+            else:
+                # random transitions: [T, B, ...] -> [M, 1, b, ...]
+                perm = jax.random.permutation(k_perm, batch_size)
+                flat = jax.tree.map(lambda x: x.reshape((batch_size,) + x.shape[2:]), (traj, adv, targets))
+                mbs = jax.tree.map(
+                    lambda x: jnp.take(x, perm, axis=0).reshape((cfg.num_minibatches, 1, minibatch_size) + x.shape[1:]),
+                    flat,
+                )
+                c0 = jnp.zeros((cfg.num_minibatches, minibatch_size, 0))
 
             def minibatch(ts, mb):
-                t, a, tg = mb
-                (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(ts.params, t, a, tg)
+                c, (t, a, tg) = mb
+                (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(ts.params, c, t, a, tg)
                 return ts.apply_gradients(grads=grads), (loss, *aux)
 
-            train_state, losses = jax.lax.scan(minibatch, train_state, mbs)
+            train_state, losses = jax.lax.scan(minibatch, train_state, (c0, mbs))
             return (train_state, key), losses
 
         (train_state, key), losses = jax.lax.scan(epoch, (train_state, key), None, cfg.update_epochs)
@@ -217,7 +290,7 @@ def make_train(cfg: Config):
             "entropy": losses[3],
             "approx_kl": losses[4],
         }
-        return RunnerState(train_state, env_state, obs, key, runner.update + 1), metrics
+        return RunnerState(train_state, env_state, obs, reset, hstate, key, runner.update + 1), metrics
 
     @jax.jit
     def train_chunk(runner: RunnerState):
@@ -227,10 +300,11 @@ def make_train(cfg: Config):
 
 
 def make_evaluate(cfg: Config, num_games: int = 1000, max_steps: int = 120, greedy: bool = True):
-    """Returns a jitted fn(params, key) -> per-game scores [num_games] (one full game per env)."""
+    """Returns a jitted fn(params, key) -> (per-game scores [num_games], finished flags), one full game per env."""
     base_env = make_env(cfg)
     agents = base_env.agents
-    network = make_network(cfg, base_env)
+    model = make_network(cfg, base_env)
+    columns = num_games * cfg.num_agents
 
     @jax.jit
     def evaluate(params, key):
@@ -238,20 +312,23 @@ def make_evaluate(cfg: Config, num_games: int = 1000, max_steps: int = 120, gree
         obs, state = jax.vmap(base_env.reset)(jax.random.split(k_reset, num_games))
 
         def step(carry, _):
-            obs, state, key, score, finished = carry
+            obs, state, hstate, first, key, score, finished = carry
             key, k_act, k_step = jax.random.split(key, 3)
             legal = _batchify(jax.vmap(base_env.get_legal_moves)(state), agents)
-            logits, _ = network.apply(params, _batchify(obs, agents), legal)
+            resets = jnp.full((1, columns), first)
+            hstate, logits, _ = model.apply(params, hstate, _batchify(obs, agents)[None], resets, legal[None])
+            logits = logits[0]
             action = jnp.argmax(logits, -1) if greedy else jax.random.categorical(k_act, logits)
             obs, state, reward, done, _ = jax.vmap(base_env.step)(
                 jax.random.split(k_step, num_games), state, _unbatchify(action, agents, num_games)
             )
             score = score + reward["__all__"] * (1 - finished)
             finished = jnp.maximum(finished, done["__all__"].astype(jnp.float32))
-            return (obs, state, key, score, finished), None
+            return (obs, state, hstate, jnp.array(False), key, score, finished), None
 
-        init = (obs, state, key, jnp.zeros(num_games), jnp.zeros(num_games))
-        (_, _, _, score, finished), _ = jax.lax.scan(step, init, None, max_steps)
+        init = (obs, state, model.initial_carry(columns), jnp.array(True), key, jnp.zeros(num_games),
+                jnp.zeros(num_games))
+        (_, _, _, _, _, score, finished), _ = jax.lax.scan(step, init, None, max_steps)
         return score, finished
 
     return evaluate
