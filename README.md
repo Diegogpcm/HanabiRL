@@ -52,3 +52,23 @@ Each output directory gets:
 
 `--max-minutes` stops cleanly after a checkpoint, so a long run can be split into several time-limited jobs that
 each run the same command.
+
+## Playing with the agent on hanab.live
+
+[hanab.live](https://hanab.live) is a community-run, open-source site for playing Hanabi online. `play_live.py` logs in
+there as a bot account and plays a trained agent's moves:
+
+```bash
+printf 'HANABI_USERNAME=<bot account>\nHANABI_PASSWORD=<password>\n' > .env   # git-ignored
+python play_live.py --run outputs/<run> --allow <your username> --create-account   # --create-account: first time only
+```
+
+On the site, create a table for 2 players with No Variant and no special options, then send the bot a private
+message `/join` (`/msg <bot account> /join` in the lobby chat) and start the game. The bot logs each move it makes
+with its top alternatives; `--sample` samples moves instead of playing the most likely one.
+
+How it works (`hanabirl/live/`): the client keeps a copy of the site's game in the JaxMARL environment and replays
+every move with the environment's own step function, so the agent sees exactly the observation it was trained on.
+Cards the bot cannot see get placeholder identities that agree with every clue it has received.
+`tests/test_live_mirror.py` checks this against the environment on simulated games: observations and legal moves
+must match exactly, at every turn.

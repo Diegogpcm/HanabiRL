@@ -9,3 +9,6 @@ logs/
 CLAUDE.local.md
 local/
 .DS_Store
+
+# hanab.live bot credentials
+.env

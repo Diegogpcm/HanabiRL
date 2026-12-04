@@ -6,3 +6,6 @@ flax==0.12.12
 optax==0.2.9
 numpy
 pytest
+# hanab.live client (play_live.py)
+websocket-client
+requests
