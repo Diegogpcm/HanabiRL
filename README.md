@@ -76,3 +76,14 @@ every move with the environment's own step function, so the agent sees exactly t
 Cards the bot cannot see get placeholder identities that agree with every clue it has received.
 `tests/test_live_mirror.py` checks this against the environment on simulated games: observations and legal moves
 must match exactly, at every turn.
+
+To analyse a finished game, `replay_game.py` fetches it from hanab.live (deck order and moves), replays it in
+JaxMARL with the real deck, and prints each move with the hands, plus the policy's choice and top alternatives at the
+bot's turns:
+
+```bash
+python replay_game.py <game id> --run outputs/<run> --seat <bot's seat>
+```
+
+If the policy's choice ever differs from the move the bot made, the live client fed it a wrong observation.
+Game ids are listed at `https://hanab.live/api/v1/history/<user>`.
