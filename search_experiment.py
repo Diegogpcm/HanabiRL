@@ -1,0 +1,247 @@
+"""Train q_phi for search and evaluate search with it (see hanabirl/belief.py and hanabirl/search.py).
+
+    python search_experiment.py train --blueprint outputs/<mlp run> --mode likelihood --out outputs/q/likelihood
+    python search_experiment.py eval --blueprint outputs/<mlp run> --mode likelihood --belief outputs/q/likelihood --K 16
+
+Evaluation: one seat searches (alternating between games), its partner is the plain blueprint. Modes for eval:
+none (blueprint only), clue (zero logits, importance weights to the public belief), likelihood / decision (q as the
+belief), importance (q as a proposal, importance weights to the public belief).
+"""
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from flax import serialization
+
+import jaxmarl
+from hanabirl.belief import MODES, BeliefNet, SelfPlay, actor_obs, make_belief_trainer
+from hanabirl.policy import Policy
+from hanabirl.search import Evaluator, actor_and_seat, combine, sample_hands
+
+
+def train(args):
+    env = jaxmarl.make("hanabi", num_agents=2)
+    policy = Policy(args.blueprint)
+    net, init, train_step = make_belief_trainer(env, policy, args.mode, K=args.K, lr=args.lr)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    init_params = None
+    if args.init:
+        template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, env.obs_size)))
+        init_params = serialization.from_bytes(template, (Path(args.init) / "belief.msgpack").read_bytes())
+    key = jax.random.PRNGKey(args.seed)
+    key, k0, k1 = jax.random.split(key, 3)
+    ts = init(k0, init_params)
+    sp = SelfPlay(env, policy, args.games)
+    obs, state = sp.reset(k1)
+    play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
+    bp_actions = jax.jit(lambda o, s: sp.blueprint_actions(policy.params, o, s))
+    # spread the games over different turns before training
+    for _ in range(int(np.random.default_rng(args.seed).integers(20, 60))):
+        key, k = jax.random.split(key)
+        obs, state, _, _ = play(k, obs, state)
+    t0, log = time.time(), out / "train.jsonl"
+    for it in range(1, args.iters + 1):
+        key, k_train, k_play = jax.random.split(key, 3)
+        ts, m = train_step(ts, k_train, obs, state, bp_actions(obs, state))
+        obs, state, _, _ = play(k_play, obs, state)
+        if it % args.log_every == 0 or it == args.iters:
+            rec = {"iter": it, "secs": round(time.time() - t0, 1), **{k: float(v) for k, v in m.items()}}
+            print(json.dumps(rec), flush=True)
+            with open(log, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            (out / "belief.msgpack").write_bytes(serialization.to_bytes(ts.params))
+    (out / "config.json").write_text(json.dumps(vars(args), indent=2))
+
+
+def evaluate(args):
+    env = jaxmarl.make("hanabi", num_agents=2)
+    policy = Policy(args.blueprint)
+    ev = Evaluator(env, policy)
+    sp = SelfPlay(env, policy, args.games)
+    hs, ncards = env.hand_size, env.num_colors * env.num_ranks
+    net = BeliefNet(hs, ncards)
+    q_params = None
+    if args.mode in MODES:
+        template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, env.obs_size)))
+        q_params = serialization.from_bytes(template, (Path(args.belief) / "belief.msgpack").read_bytes())
+    importance = args.mode in ("clue", "importance")
+    G, noop = args.games, int(env.num_moves) - 1
+    searcher = jnp.arange(G) % 2  # agent index that searches in each game
+
+    def search_one(key, obs_a, state, a_bp):
+        actor, seat = actor_and_seat(env, state)
+        logits = net.apply(q_params, obs_a) if q_params is not None else jnp.zeros((hs, ncards))
+        hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, args.K)
+        q = ev.world_values(policy.params, key, state, seat, actor, hands)
+        qhat, ok = combine(q, log_q, log_p, valid, importance)
+        legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
+        best = jnp.argmax(jnp.where(legal, qhat, -jnp.inf))
+        return jnp.where(ok & (qhat[best] - qhat[a_bp] > args.delta), best, a_bp)
+
+    @jax.jit
+    def turn(key, obs, state, finished, fireworks, lives, deviations):
+        acts = sp.blueprint_actions(policy.params, obs, state)  # [G, N]
+        actor, _ = jax.vmap(lambda s: actor_and_seat(env, s))(state)
+        a_bp = jnp.take_along_axis(acts, actor[:, None], 1)[:, 0]
+        if args.mode != "none":
+            k_s, key = jax.random.split(key)
+            chosen = jax.vmap(search_one)(jax.random.split(k_s, G), actor_obs(env, obs, actor), state, a_bp)
+            chosen = jnp.where(actor == searcher, chosen, a_bp)
+        else:
+            chosen = a_bp
+        deviations = deviations + ((chosen != a_bp) & ~finished)
+        acts = jnp.where(jnp.arange(len(env.agents))[None] == actor[:, None], chosen[:, None], noop)
+        dict_acts = {a: acts[:, i] for i, a in enumerate(env.agents)}
+        obs2, state2, _, done, _ = jax.vmap(env.step_env)(jax.random.split(key, G), state, dict_acts)
+        d = done["__all__"]
+        newly = d & ~finished
+        fireworks = jnp.where(newly, state2.fireworks.sum((1, 2)), fireworks)
+        lives = jnp.where(newly, state2.life_tokens.sum(-1), lives)
+        keep = lambda n, o: jnp.where(finished.reshape((-1,) + (1,) * (n.ndim - 1)), o, n)
+        obs2 = jax.tree.map(keep, obs2, obs)
+        state2 = jax.tree.map(keep, state2, state)
+        return obs2, state2, finished | d, fireworks, lives, deviations
+
+    key = jax.random.PRNGKey(args.seed)
+    key, k0 = jax.random.split(key)
+    obs, state = sp.reset(k0)
+    finished = jnp.zeros(G, bool)
+    fireworks, lives, deviations = jnp.zeros(G), jnp.zeros(G), jnp.zeros(G)
+    t0 = time.time()
+    for _ in range(100):
+        key, k = jax.random.split(key)
+        obs, state, finished, fireworks, lives, deviations = turn(k, obs, state, finished, fireworks, lives,
+                                                                  deviations)
+        if bool(finished.all()):
+            break
+    score = np.asarray(jnp.where(lives == 0, 0.0, fireworks))
+    rec = {"blueprint": Path(args.blueprint).name, "mode": args.mode, "belief": args.belief, "K": args.K,
+           "delta": args.delta, "games": G, "mean_score": float(score.mean()),
+           "sem": float(score.std() / math.sqrt(G)), "perfect_rate": float((score == 25).mean()),
+           "bomb_rate": float((score == 0).mean()), "strikes": float(np.asarray(3 - lives).mean()),
+           "deviations_per_game": float(np.asarray(deviations).mean()), "unfinished": int((~finished).sum()),
+           "secs": round(time.time() - t0, 1)}
+    print(json.dumps(rec), flush=True)
+    if args.results:
+        with open(args.results, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def decisions(args):
+    """Decision quality on states from greedy blueprint self-play, scored in the true world (real hand and deck):
+    gain = R(search's move) - R(blueprint's move) and regret = R(best move) - R(search's move), where R is the
+    depth-limited value with the real cards. Much less noisy than game scores; the oracle searches the true world."""
+    env = jaxmarl.make("hanabi", num_agents=2)
+    policy = Policy(args.blueprint)
+    ev = Evaluator(env, policy)
+    sp = SelfPlay(env, policy, args.games)
+    hs, ncards = env.hand_size, env.num_colors * env.num_ranks
+    net = BeliefNet(hs, ncards)
+    template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, env.obs_size)))
+    samplers = [("clue", None, True)]
+    for spec in args.belief or []:
+        mode, path = spec.split("=")
+        q = serialization.from_bytes(template, (Path(path) / "belief.msgpack").read_bytes())
+        samplers.append((mode, q, mode == "importance"))
+    play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
+
+    def make(q_params, importance, K):
+        def one(key, obs_a, state, a_bp):
+            actor, seat = actor_and_seat(env, state)
+            logits = net.apply(q_params, obs_a) if q_params is not None else jnp.zeros((hs, ncards))
+            hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, K)
+            q = ev.world_values(policy.params, key, state, seat, actor, hands)
+            qhat, ok = combine(q, log_q, log_p, valid, importance)
+            legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
+            best = jnp.argmax(jnp.where(legal, qhat, -jnp.inf))
+            return jnp.where(ok & (qhat[best] - qhat[a_bp] > args.delta), best, a_bp)
+        return jax.jit(jax.vmap(one))
+
+    def truth(key, state):
+        actor, _ = actor_and_seat(env, state)
+        r = ev.action_values(policy.params, key, state, actor)
+        legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
+        return jnp.where(legal, r, -jnp.inf)
+    truth = jax.jit(jax.vmap(truth))
+    fns = {(name, K): make(qp, imp, K) for name, qp, imp in samplers for K in args.Ks}
+
+    key = jax.random.PRNGKey(args.seed)
+    key, k0 = jax.random.split(key)
+    obs, state = sp.reset(k0)
+    stats = {k: [] for k in list(fns) + [("blueprint", 0), ("oracle", 0)]}
+    for step in range(args.steps):
+        key, k_play, k_eval = jax.random.split(key, 3)
+        obs, state, _, _ = play(k_play, obs, state)
+        if step < 10:
+            continue  # let the games spread over turns
+        acts = sp.blueprint_actions(policy.params, obs, state)
+        actor, _ = jax.vmap(lambda s: actor_and_seat(env, s))(state)
+        a_bp = jnp.take_along_axis(acts, actor[:, None], 1)[:, 0]
+        r = truth(jax.random.split(k_eval, args.games), state)  # [G, A]
+        best = r.max(-1)
+        r_bp = jnp.take_along_axis(r, a_bp[:, None], 1)[:, 0]
+        stats[("blueprint", 0)].append(np.stack([np.zeros(args.games), np.asarray(best - r_bp), np.zeros(args.games)]))
+        stats[("oracle", 0)].append(np.stack([np.asarray(best - r_bp), np.zeros(args.games),
+                                              np.asarray(jnp.argmax(r, -1) != a_bp, np.float32)]))
+        obs_a = actor_obs(env, obs, actor)
+        for (name, K), fn in fns.items():
+            ch = fn(jax.random.split(k_eval, args.games), obs_a, state, a_bp)
+            r_ch = jnp.take_along_axis(r, ch[:, None], 1)[:, 0]
+            stats[(name, K)].append(np.stack([np.asarray(r_ch - r_bp), np.asarray(best - r_ch),
+                                              np.asarray(ch != a_bp, np.float32)]))
+    for (name, K), v in stats.items():
+        v = np.concatenate(v, 1)  # [3, n]
+        rec = {"blueprint": Path(args.blueprint).name, "sampler": name, "K": K, "delta": args.delta,
+               "decisions": v.shape[1], "gain": float(v[0].mean()), "gain_sem": float(v[0].std() / math.sqrt(v.shape[1])),
+               "regret": float(v[1].mean()), "deviation_rate": float(v[2].mean())}
+        print(json.dumps(rec), flush=True)
+        if args.results:
+            with open(args.results, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("train")
+    t.add_argument("--blueprint", required=True)
+    t.add_argument("--mode", choices=MODES, required=True)
+    t.add_argument("--out", required=True)
+    t.add_argument("--init", help="start from this belief directory (e.g. likelihood, for decision)")
+    t.add_argument("--iters", type=int, default=5000)
+    t.add_argument("--games", type=int, default=256)
+    t.add_argument("--K", type=int, default=8)
+    t.add_argument("--lr", type=float, default=3e-4)
+    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--log-every", type=int, default=100)
+    e = sub.add_parser("eval")
+    e.add_argument("--blueprint", required=True)
+    e.add_argument("--mode", choices=("none", "clue") + MODES, required=True)
+    e.add_argument("--belief")
+    e.add_argument("--K", type=int, default=16)
+    e.add_argument("--delta", type=float, default=0.0, help="deviate from the blueprint only if Q gains more")
+    e.add_argument("--games", type=int, default=1000)
+    e.add_argument("--seed", type=int, default=1)
+    e.add_argument("--results", help="append the result line to this file")
+    dq = sub.add_parser("decisions")
+    dq.add_argument("--blueprint", required=True)
+    dq.add_argument("--belief", nargs="*", help="mode=directory, e.g. likelihood=outputs/q/likelihood")
+    dq.add_argument("--Ks", type=int, nargs="+", default=[4, 16, 64])
+    dq.add_argument("--delta", type=float, default=0.0)
+    dq.add_argument("--games", type=int, default=256)
+    dq.add_argument("--steps", type=int, default=60)
+    dq.add_argument("--seed", type=int, default=2)
+    dq.add_argument("--results")
+    args = p.parse_args()
+    {"train": train, "eval": evaluate, "decisions": decisions}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

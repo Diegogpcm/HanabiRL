@@ -1,0 +1,112 @@
+"""Search core: sampling probabilities are exact, search never reads the hidden hand, and world values follow the
+rules."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+import jaxmarl
+from hanabirl.obl import resample_hand, set_hand
+from hanabirl.search import (Evaluator, actor_and_seat, combine, hand_log_prob, hand_onehot, sample_hands,
+                             true_hand)
+from tests.test_live_client import make_run
+from tests.test_obl import random_states
+
+
+@pytest.fixture(scope="module")
+def blueprint(tmp_path_factory):
+    from hanabirl.policy import Policy
+    return Policy(make_run(tmp_path_factory.mktemp("bp") / "mlp", "mlp"))
+
+
+def test_actor_is_the_agent_to_move():
+    env = jaxmarl.make("hanabi", num_agents=2)
+    for i, state in enumerate(random_states(env, 3, n=30)):
+        state = state.replace(seat_order=jnp.asarray(np.random.default_rng(i).permutation(2)))
+        actor, _ = actor_and_seat(env, state)
+        legal = env.get_legal_moves(state)
+        noop = int(env.num_moves) - 1
+        assert legal[env.agents[int(actor)]][noop] == 0 and legal[env.agents[1 - int(actor)]][noop] == 1
+
+
+def test_importance_weights_recover_the_public_posterior():
+    """With zero logits and importance weights, slot marginals match the exact sampler of hanabirl.obl."""
+    env = jaxmarl.make("hanabi", num_agents=2)
+    state = random_states(env, 1, n=12)[-1]
+    seat = int(jnp.argmax(state.cur_player_idx))
+    logits = jnp.zeros((env.hand_size, 25))
+    hands, log_q, log_p, valid = jax.jit(lambda k: sample_hands(env, k, state, seat, logits, 40000))(
+        jax.random.PRNGKey(0))
+    assert bool(valid.all())
+    w = np.asarray(jax.nn.softmax(log_p - log_q))
+    exact = jax.jit(jax.vmap(lambda k: resample_hand(env, k, state)[0].player_hands[seat]))(
+        jax.random.split(jax.random.PRNGKey(1), 40000))
+    exact = np.asarray(exact.reshape(40000, env.hand_size, 25)).mean(0)  # [hs, 25] marginals
+    est = np.zeros_like(exact)
+    h = np.asarray(hands)
+    for s in range(env.hand_size):
+        np.add.at(est[s], h[:, s], w)
+    assert np.abs(est - exact).max() < 0.02, np.abs(est - exact).max()
+    # and log_q is the probability the sampler actually used: matches empirical frequency of a frequent hand
+    lq, _, ok = hand_log_prob(env, state, seat, logits, hands[0])
+    assert bool(ok) and np.isclose(float(lq), float(log_q[0]))
+
+
+def test_search_does_not_read_the_hidden_hand(blueprint):
+    env = jaxmarl.make("hanabi", num_agents=2)
+    ev = Evaluator(env, blueprint)
+    logits = jnp.zeros((env.hand_size, 25))
+
+    @jax.jit
+    def search(state, key):
+        actor, seat = actor_and_seat(env, state)
+        hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, 8)
+        q = ev.world_values(blueprint.params, key, state, seat, actor, hands)
+        return combine(q, log_q, log_p, valid, importance=True)[0]
+
+    for i, state in enumerate(random_states(env, 4, n=6)):
+        other, ok = resample_hand(env, jax.random.PRNGKey(100 + i), state)  # same knowledge, other real hand
+        assert bool(ok)
+        a, b = search(state, jax.random.PRNGKey(i)), search(other, jax.random.PRNGKey(i))
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+
+
+def test_world_values_follow_the_rules(blueprint):
+    """With gamma = 0, Q is the immediate reward in the given world: +1 for playing the playable 1, 0 for playing
+    the 5 (a strike, not the last life) and for discarding; same for a sampled world where slot 0 is known to be a 1."""
+    env = jaxmarl.make("hanabi", num_agents=2)
+    ev = Evaluator(env, blueprint, gamma=0.0)
+    full = np.asarray(env.get_full_deck())
+    pairs = np.array([np.argwhere(c)[0] for c in full])
+    rng = np.random.default_rng(0)
+    order = list(rng.permutation(len(pairs)))
+    first_one = next(i for i in order if pairs[i, 1] == 0)
+    first_five = next(i for i in order if pairs[i, 1] == 4)
+    order.remove(first_one); order.remove(first_five)
+    order = [first_one, first_five] + order  # seat 0: slot 0 a 1 (playable), slot 1 a 5 (not playable)
+    _, state = env.reset_from_deck_of_pairs(jnp.asarray(pairs[order]))
+    actor, seat = actor_and_seat(env, state)
+    assert int(seat) == 0
+    world = set_hand(env, jax.random.PRNGKey(0), state, seat, hand_onehot(env, true_hand(env, state, seat)))
+    q = np.asarray(jax.jit(lambda w: ev.action_values(blueprint.params, jax.random.PRNGKey(0), w, actor))(world))
+    hs = env.hand_size
+    assert q[hs + 0] == 1.0 and q[hs + 1] == 0.0 and q[0] == 0.0 and q[1] == 0.0
+
+
+@pytest.mark.parametrize("mode", ["likelihood", "importance", "decision"])
+def test_belief_training_modes_run(blueprint, mode):
+    from hanabirl.belief import SelfPlay, make_belief_trainer
+
+    env = jaxmarl.make("hanabi", num_agents=2)
+    _, init, train_step = make_belief_trainer(env, blueprint, mode, K=2, hidden=(32,))
+    ts = init(jax.random.PRNGKey(0))
+    sp = SelfPlay(env, blueprint, 4)
+    obs, state = sp.reset(jax.random.PRNGKey(1))
+    acts = sp.blueprint_actions(blueprint.params, obs, state)
+    before = jax.tree.leaves(ts.params)[0].copy()
+    for i in range(2):
+        ts, m = train_step(ts, jax.random.PRNGKey(i), obs, state, acts)
+        assert all(np.isfinite(float(v)) for v in m.values()), m
+    if mode != "decision":  # decision has zero gradient when no sampled world changes the move
+        assert not np.allclose(before, jax.tree.leaves(ts.params)[0])

@@ -51,17 +51,23 @@ def resample_hand(env, key, state, tries: int = 32):
     ok = accepted.any()
     new_hand = jnp.where(ok, onehot[first], hand)  # [hs, C*R]
 
-    # undealt deck: the remaining unseen cards, reshuffled, from position num_cards_dealt on
+    return set_hand(env, k_deck, state, seat, new_hand), ok
+
+
+def set_hand(env, key, state, seat, new_hand):
+    """`state` with `seat`'s hand replaced by new_hand [hs, C*R] (one-hot rows, zero rows for empty slots) and the
+    undealt deck rebuilt as a random shuffle of the cards `seat` cannot see that are not in new_hand."""
+    ncards = env.num_colors * env.num_ranks
+    count = unseen_counts(env, state, seat)
     pool = (count - new_hand.sum(0)).astype(jnp.int32)
     cards = jnp.repeat(jnp.arange(ncards), pool, total_repeat_length=env.deck_size)
     n_left = pool.sum()
     order = jnp.argsort(jnp.where(jnp.arange(env.deck_size) < n_left,
-                                  jax.random.uniform(k_deck, (env.deck_size,)), 2.0))
+                                  jax.random.uniform(key, (env.deck_size,)), 2.0))
     cards = cards[order]
     pos = jnp.arange(env.deck_size) - state.num_cards_dealt
     undealt = (pos >= 0) & (pos < n_left)
     deck = jax.nn.one_hot(cards[jnp.clip(pos, 0, env.deck_size - 1)], ncards) * undealt[:, None]
     deck = deck.reshape(state.deck.shape).astype(state.deck.dtype)
-
     hands = state.player_hands.at[seat].set(new_hand.reshape(state.player_hands.shape[1:]).astype(state.player_hands.dtype))
-    return state.replace(player_hands=hands, deck=deck), ok
+    return state.replace(player_hands=hands, deck=deck)
