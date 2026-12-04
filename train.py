@@ -1,7 +1,9 @@
 """Train an IPPO self-play agent on Hanabi.
 
 Writes into --outdir: config.json, metrics.jsonl (one line per chunk), checkpoint.msgpack (latest) and eval.jsonl.
-Re-running with the same --outdir resumes from the checkpoint, so long runs can be split over several jobs.
+Re-running with the same --outdir resumes from the checkpoint, so long runs can be split over several jobs. A resumed
+run may change --total-timesteps (to cut a run short or extend it): the learning-rate decay then follows the new total.
+--stop-after-flat N ends a run once N evaluations in a row have not beaten the best score by --flat-tol.
 
 Example (quick local smoke run):
     python train.py --outdir outputs/smoke --num-envs 16 --num-steps 16 --total-timesteps 20000 --updates-per-chunk 5
@@ -27,6 +29,9 @@ def parse_args() -> tuple[Config, argparse.Namespace]:
     p.add_argument("--eval-every", type=int, default=10, help="evaluate every N chunks (0 = only at the end)")
     p.add_argument("--eval-games", type=int, default=1000)
     p.add_argument("--max-minutes", type=float, default=0, help="stop cleanly (after a checkpoint) after this long")
+    p.add_argument("--stop-after-flat", type=int, default=0,
+                   help="stop once this many evaluations in a row did not beat the best by --flat-tol (0 = never)")
+    p.add_argument("--flat-tol", type=float, default=0.05, help="improvement in mean score that counts (points)")
     for f in fields(Config):
         flag = "--" + f.name.replace("_", "-")
         if f.name == "hidden_sizes":
@@ -52,8 +57,12 @@ def main():
         saved = json.loads(cfg_path.read_text())
         saved["hidden_sizes"] = tuple(saved["hidden_sizes"])
         saved = Config(**saved).to_dict()  # fields added since the run started take their defaults
-        if saved != cfg.to_dict():
+        if {**saved, "total_timesteps": cfg.total_timesteps} != cfg.to_dict():
             raise SystemExit(f"{cfg_path} differs from the given arguments; use a new --outdir.\nsaved: {saved}")
+        if saved["total_timesteps"] != cfg.total_timesteps:
+            print(f"total_timesteps changed {saved['total_timesteps']} -> {cfg.total_timesteps}; "
+                  "the learning-rate decay follows the new total", flush=True)
+            cfg_path.write_text(json.dumps(cfg.to_dict(), indent=2))
     else:
         cfg_path.write_text(json.dumps(cfg.to_dict(), indent=2))
 
@@ -80,6 +89,16 @@ def main():
         tmp.write_bytes(serialization.to_bytes(state))
         tmp.replace(ckpt_path)
 
+    history = []  # mean scores of all evaluations of this run, also from earlier jobs
+    if (out / "eval.jsonl").exists():
+        history = [json.loads(l)["mean_score"] for l in (out / "eval.jsonl").read_text().splitlines() if l.strip()]
+
+    def flat() -> bool:
+        n = args.stop_after_flat
+        if not n or len(history) <= n:
+            return False
+        return max(history[-n:]) < max(history[:-n]) + args.flat_tol
+
     def run_eval():
         scores, finished = evaluate(runner.train_state.params, jax.random.PRNGKey(12345))
         scores, finished = np.asarray(scores), np.asarray(finished)
@@ -89,6 +108,7 @@ def main():
                "unfinished": int((finished == 0).sum())}
         with open(out / "eval.jsonl", "a") as f:
             f.write(json.dumps(rec) + "\n")
+        history.append(rec["mean_score"])
         print(f"[eval] {rec}", flush=True)
 
     t_start = time.time()
@@ -109,6 +129,10 @@ def main():
         if args.eval_every and (update // cfg.updates_per_chunk) % args.eval_every == 0:
             run_eval()
             evaluated_at = update
+            if flat():
+                print(f"no improvement of {args.flat_tol} in the last {args.stop_after_flat} evaluations; stopping",
+                      flush=True)
+                break
         if args.max_minutes and time.time() - t_start > args.max_minutes * 60:
             print("time budget reached; checkpoint saved, exiting for resubmission", flush=True)
             return
