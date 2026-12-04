@@ -137,7 +137,8 @@ class ScannedTransformer(nn.Module):
         cache, valid = carry
         cache = jnp.where(resets[:, None, None, None], 0.0, cache)
         valid = jnp.where(resets[:, None], False, valid)
-        return TransformerCell(self.d_model, self.num_layers, self.num_heads, self.window, name="cell")(
+        # rematerialised: the backward pass recomputes each step's attention instead of storing it (memory)
+        return nn.remat(TransformerCell)(self.d_model, self.num_layers, self.num_heads, self.window, name="cell")(
             (cache, valid), x)
 
     @staticmethod
