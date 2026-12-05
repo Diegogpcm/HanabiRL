@@ -20,10 +20,11 @@ from hanabirl.live.sim import simulate
 from hanabirl.policy import Policy
 
 
-def make_run(dirpath: Path, network: str) -> Path:
+def make_run(dirpath: Path, network: str, num_agents: int = 2) -> Path:
     """A briefly trained tiny policy, saved like train.py does."""
     cfg = Config(num_envs=8, num_steps=8, total_timesteps=8 * 8 * 2, updates_per_chunk=2, num_minibatches=2,
-                 update_epochs=1, hidden_sizes=(32, 32), network=network)
+                 update_epochs=1, hidden_sizes=(32, 32), network=network,
+                 num_agents=num_agents)
     init, train_chunk = make_train(cfg)
     runner, _ = train_chunk(init(jax.random.PRNGKey(0)))
     dirpath.mkdir(parents=True)

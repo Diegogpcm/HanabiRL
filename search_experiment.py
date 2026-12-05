@@ -20,14 +20,15 @@ import numpy as np
 from flax import serialization
 
 import jaxmarl
+from hanabirl.ippo import make_env
 from hanabirl.belief import MODES, BeliefNet, SelfPlay, actor_obs, make_belief_trainer
 from hanabirl.policy import Policy
 from hanabirl.search import Evaluator, actor_and_seat, combine, sample_hands
 
 
 def train(args):
-    env = jaxmarl.make("hanabi", num_agents=2)
     policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)  # as many players as the blueprint was trained for
     net, init, train_step = make_belief_trainer(env, policy, args.mode, K=args.K, lr=args.lr)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -61,8 +62,8 @@ def train(args):
 
 
 def evaluate(args):
-    env = jaxmarl.make("hanabi", num_agents=2)
     policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)  # as many players as the blueprint was trained for
     ev = Evaluator(env, policy)
     sp = SelfPlay(env, policy, args.games)
     hs, ncards = env.hand_size, env.num_colors * env.num_ranks
@@ -73,7 +74,9 @@ def evaluate(args):
         q_params = serialization.from_bytes(template, (Path(args.belief) / "belief.msgpack").read_bytes())
     importance = args.mode in ("clue", "importance")
     G, noop = args.games, int(env.num_moves) - 1
-    searcher = jnp.arange(G) % 2  # agent index that searches in each game
+    # agent index that searches in each game (rotating over seats), or every agent with --all-search; the simulated
+    # partners always play the blueprint, so searching with all players breaks that assumption a little (use delta > 0)
+    searcher = jnp.arange(G) % env.num_agents
 
     def search_one(key, obs_a, state, a_bp):
         actor, seat = actor_and_seat(env, state)
@@ -93,7 +96,7 @@ def evaluate(args):
         if args.mode != "none":
             k_s, key = jax.random.split(key)
             chosen = jax.vmap(search_one)(jax.random.split(k_s, G), actor_obs(env, obs, actor), state, a_bp)
-            chosen = jnp.where(actor == searcher, chosen, a_bp)
+            chosen = jnp.where((actor == searcher) | args.all_search, chosen, a_bp)
         else:
             chosen = a_bp
         deviations = deviations + ((chosen != a_bp) & ~finished)
@@ -122,7 +125,8 @@ def evaluate(args):
         if bool(finished.all()):
             break
     score = np.asarray(jnp.where(lives == 0, 0.0, fireworks))
-    rec = {"blueprint": Path(args.blueprint).name, "mode": args.mode, "belief": args.belief, "K": args.K,
+    rec = {"blueprint": Path(args.blueprint).name, "players": env.num_agents, "all_search": args.all_search,
+           "mode": args.mode, "belief": args.belief, "K": args.K,
            "delta": args.delta, "games": G, "mean_score": float(score.mean()),
            "sem": float(score.std() / math.sqrt(G)), "perfect_rate": float((score == 25).mean()),
            "bomb_rate": float((score == 0).mean()), "strikes": float(np.asarray(3 - lives).mean()),
@@ -138,8 +142,8 @@ def decisions(args):
     """Decision quality on states from greedy blueprint self-play, scored in the true world (real hand and deck):
     gain = R(search's move) - R(blueprint's move) and regret = R(best move) - R(search's move), where R is the
     depth-limited value with the real cards. Much less noisy than game scores; the oracle searches the true world."""
-    env = jaxmarl.make("hanabi", num_agents=2)
     policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)  # as many players as the blueprint was trained for
     ev = Evaluator(env, policy)
     sp = SelfPlay(env, policy, args.games)
     hs, ncards = env.hand_size, env.num_colors * env.num_ranks
@@ -227,6 +231,7 @@ def main():
     e.add_argument("--belief")
     e.add_argument("--K", type=int, default=16)
     e.add_argument("--delta", type=float, default=0.0, help="deviate from the blueprint only if Q gains more")
+    e.add_argument("--all-search", action="store_true", help="every player searches (default: one per game)")
     e.add_argument("--games", type=int, default=1000)
     e.add_argument("--seed", type=int, default=1)
     e.add_argument("--results", help="append the result line to this file")

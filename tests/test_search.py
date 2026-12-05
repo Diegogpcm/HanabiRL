@@ -110,3 +110,27 @@ def test_belief_training_modes_run(blueprint, mode):
         assert all(np.isfinite(float(v)) for v in m.values()), m
     if mode != "decision":  # decision has zero gradient when no sampled world changes the move
         assert not np.allclose(before, jax.tree.leaves(ts.params)[0])
+
+
+def test_five_player_search_does_not_read_the_hidden_hand(tmp_path):
+    """With 5 players (hand size 4, four blueprint partners answering), search still only uses public information."""
+    from hanabirl.policy import Policy
+
+    bp = Policy(make_run(tmp_path / "bp5", "mlp", num_agents=5))
+    env = jaxmarl.make("hanabi", num_agents=5)
+    assert env.hand_size == 4
+    ev = Evaluator(env, bp)
+    logits = jnp.zeros((env.hand_size, 25))
+
+    @jax.jit
+    def search(state, key):
+        actor, seat = actor_and_seat(env, state)
+        hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, 4)
+        q = ev.world_values(bp.params, key, state, seat, actor, hands)
+        return combine(q, log_q, log_p, valid, importance=True)[0]
+
+    for i, state in enumerate(random_states(env, 7, n=4)):
+        other, ok = resample_hand(env, jax.random.PRNGKey(200 + i), state)
+        assert bool(ok)
+        a, b = search(state, jax.random.PRNGKey(i)), search(other, jax.random.PRNGKey(i))
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
