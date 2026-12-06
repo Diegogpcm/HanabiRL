@@ -15,9 +15,14 @@ from tests.test_obl import random_states
 
 
 @pytest.fixture(scope="module")
-def blueprint(tmp_path_factory):
+def blueprint_dir(tmp_path_factory):
+    return make_run(tmp_path_factory.mktemp("bp") / "mlp", "mlp")
+
+
+@pytest.fixture(scope="module")
+def blueprint(blueprint_dir):
     from hanabirl.policy import Policy
-    return Policy(make_run(tmp_path_factory.mktemp("bp") / "mlp", "mlp"))
+    return Policy(blueprint_dir)
 
 
 def test_actor_is_the_agent_to_move():
@@ -134,3 +139,18 @@ def test_five_player_search_does_not_read_the_hidden_hand(tmp_path):
         assert bool(ok)
         a, b = search(state, jax.random.PRNGKey(i)), search(other, jax.random.PRNGKey(i))
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+
+
+def test_ceiling_runs_and_full_oracle_bounds_hand_oracle(blueprint_dir, tmp_path):
+    import json
+    import types
+
+    from search_experiment import ceiling
+
+    res = tmp_path / "c.jsonl"
+    ceiling(types.SimpleNamespace(blueprint=str(blueprint_dir), Ks=[1, 2], games=4, steps=12, every=1, seed=0,
+                                  results=str(res)))
+    recs = [json.loads(l) for l in res.read_text().splitlines()]
+    full, hand = recs[0], recs[1:]
+    assert full["who"] == "full oracle" and full["gain"] >= 0
+    assert all(h["gain"] <= full["gain"] + 1e-6 for h in hand)

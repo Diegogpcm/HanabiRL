@@ -23,7 +23,7 @@ import jaxmarl
 from hanabirl.ippo import make_env
 from hanabirl.belief import MODES, BeliefNet, SelfPlay, actor_obs, make_belief_trainer
 from hanabirl.policy import Policy
-from hanabirl.search import Evaluator, actor_and_seat, combine, sample_hands
+from hanabirl.search import Evaluator, actor_and_seat, combine, sample_hands, true_hand
 
 
 def train(args):
@@ -211,6 +211,102 @@ def decisions(args):
                 f.write(json.dumps(rec) + "\n")
 
 
+def move_type(env, a):
+    """0 discard, 1 play, 2 colour clue, 3 rank clue (action ids: discards, plays, colour clues, rank clues, no-op)."""
+    hs, n = env.hand_size, env.num_agents
+    return jnp.where(a < hs, 0, jnp.where(a < 2 * hs, 1, jnp.where(a < 2 * hs + (n - 1) * env.num_colors, 2, 3)))
+
+
+TYPES = ("discard", "play", "colour clue", "rank clue")
+
+
+def ceiling(args):
+    """How much any belief about the searcher's own hand could gain over the blueprint, at this search depth.
+
+    On states from greedy blueprint self-play, every legal move is scored in the true world (real hand and real deck
+    order): R(a). Then
+      - hand oracle (K): searches K worlds with the TRUE hand and the undealt deck reshuffled, i.e. knows its own
+        cards but not future draws: the best any belief over the own hand can do with K deck samples;
+      - full oracle: argmax R, also knowing future draws (not reachable by any belief; an upper bound only).
+    gain = R(choice) - R(blueprint move). Broken down by the type of the blueprint's move and of the chosen move."""
+    policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)
+    ev = Evaluator(env, policy)
+    sp = SelfPlay(env, policy, args.games)
+    play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
+
+    def legal_of(state, actor):
+        return jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
+
+    def pick(values, a_bp):
+        """argmax, keeping the blueprint's move when it ties with the best (so deviations are real changes)."""
+        best = jnp.argmax(values)
+        return jnp.where(values[a_bp] >= values[best] - 1e-6, a_bp, best)
+
+    @jax.jit
+    def evaluate(key, state, a_bp):
+        def one(k, st, b):
+            actor, seat = actor_and_seat(env, st)
+            legal = legal_of(st, actor)
+            k_true, k_hand = jax.random.split(k)
+            r = jnp.where(legal, ev.action_values(policy.params, k_true, st, actor), -jnp.inf)
+            hands = jnp.broadcast_to(true_hand(env, st, seat), (max(args.Ks), env.hand_size))
+            q = ev.world_values(policy.params, k_hand, st, seat, actor, hands)  # [Kmax, A], reshuffled decks
+            choices = [pick(jnp.where(legal, q[:K].mean(0), -jnp.inf), b) for K in args.Ks]
+            return r, pick(r, b), jnp.stack(choices)
+        return jax.vmap(one)(jax.random.split(key, state.deck.shape[0]), state, a_bp)
+
+    key = jax.random.PRNGKey(args.seed)
+    key, k0 = jax.random.split(key)
+    obs, state = sp.reset(k0)
+    rows = []  # per decision: blueprint type, r_bp, r_best, argmax-R, per K (choice, r_choice)
+    t0 = time.time()
+    for step in range(args.steps):
+        key, k_play, k_eval = jax.random.split(key, 3)
+        if step >= 10 and (step - 10) % args.every == 0:
+            acts = sp.blueprint_actions(policy.params, obs, state)
+            actor, _ = jax.vmap(lambda s: actor_and_seat(env, s))(state)
+            a_bp = jnp.take_along_axis(acts, actor[:, None], 1)[:, 0]
+            r, best, ch = evaluate(k_eval, state, a_bp)
+            take = lambda a: jnp.take_along_axis(r, a[:, None], 1)[:, 0]
+            rows.append({"bp": np.asarray(a_bp), "r_bp": np.asarray(take(a_bp)), "best": np.asarray(best),
+                         "r_best": np.asarray(r.max(-1)), "ch": np.asarray(ch),
+                         "r_ch": np.asarray(jnp.take_along_axis(r, ch, 1))})
+            print(f"step {step}: {sum(len(x['bp']) for x in rows)} decisions, {time.time() - t0:.0f}s", flush=True)
+        obs, state, _, _ = play(k_play, obs, state)
+    cat = {k: np.concatenate([x[k] for x in rows]) for k in rows[0]}
+    n = len(cat["bp"])
+    mt = lambda a: np.asarray(move_type(env, jnp.asarray(a)))
+    bp_type = mt(cat["bp"])
+    sem = lambda x: float(x.std() / math.sqrt(len(x)))
+
+    def summary(name, K, choice, r_choice):
+        g = r_choice - cat["r_bp"]
+        rec = {"blueprint": Path(args.blueprint).name, "players": env.num_agents, "who": name, "K": K, "decisions": n,
+               "gain": float(g.mean()), "gain_sem": sem(g), "deviation_rate": float((choice != cat["bp"]).mean()),
+               "by_blueprint_move": {}, "deviations": {}}
+        for t, tn in enumerate(TYPES):
+            m = bp_type == t
+            if m.any():
+                rec["by_blueprint_move"][tn] = {"share": float(m.mean()), "gain": float(g[m].mean()),
+                                                "deviation_rate": float((choice[m] != cat["bp"][m]).mean())}
+        dev = choice != cat["bp"]
+        ct = mt(choice)
+        for t1, n1 in enumerate(TYPES):
+            for t2, n2 in enumerate(TYPES):
+                m = dev & (bp_type == t1) & (ct == t2)
+                if m.sum() >= 1:
+                    rec["deviations"][f"{n1} -> {n2}"] = {"share": float(m.mean()), "mean_gain": float(g[m].mean())}
+        print(json.dumps(rec), flush=True)
+        if args.results:
+            with open(args.results, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+
+    summary("full oracle", 0, cat["best"], cat["r_best"])
+    for i, K in enumerate(args.Ks):
+        summary("hand oracle", K, cat["ch"][:, i], cat["r_ch"][:, i])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -240,12 +336,20 @@ def main():
     dq.add_argument("--belief", nargs="*", help="mode=directory, e.g. likelihood=outputs/q/likelihood")
     dq.add_argument("--Ks", type=int, nargs="+", default=[4, 16, 64])
     dq.add_argument("--delta", type=float, default=0.0)
+    c = sub.add_parser("ceiling", help="gain over the blueprint from knowing the own hand (and the deck)")
+    c.add_argument("--blueprint", required=True)
+    c.add_argument("--Ks", type=int, nargs="+", default=[1, 4, 16])
+    c.add_argument("--games", type=int, default=64)
+    c.add_argument("--steps", type=int, default=90, help="self-play turns; decisions taken from turn 10 on")
+    c.add_argument("--every", type=int, default=5, help="evaluate every N turns")
+    c.add_argument("--seed", type=int, default=3)
+    c.add_argument("--results")
     dq.add_argument("--games", type=int, default=256)
     dq.add_argument("--steps", type=int, default=60)
     dq.add_argument("--seed", type=int, default=2)
     dq.add_argument("--results")
     args = p.parse_args()
-    {"train": train, "eval": evaluate, "decisions": decisions}[args.cmd](args)
+    {"train": train, "eval": evaluate, "decisions": decisions, "ceiling": ceiling}[args.cmd](args)
 
 
 if __name__ == "__main__":
