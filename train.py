@@ -1,6 +1,8 @@
 """Train an IPPO self-play agent on Hanabi.
 
-Writes into --outdir: config.json, metrics.jsonl (one line per chunk), checkpoint.msgpack (latest) and eval.jsonl.
+Writes into --outdir: config.json, metrics.jsonl (one line per chunk), checkpoint.msgpack (latest) and eval.jsonl, and
+snapshots/<timesteps>.msgpack (parameters only) every --snapshot-every steps, to test earlier stages later
+(hanabirl.policy.Policy accepts a snapshot file in place of the run directory).
 Re-running with the same --outdir resumes from the checkpoint, so long runs can be split over several jobs. A resumed
 run may change --total-timesteps (to cut a run short or extend it): the learning-rate decay then follows the new total.
 --stop-after-flat N ends a run once N evaluations in a row have not beaten the best score by --flat-tol.
@@ -29,6 +31,8 @@ def parse_args() -> tuple[Config, argparse.Namespace]:
     p.add_argument("--eval-every", type=int, default=10, help="evaluate every N chunks (0 = only at the end)")
     p.add_argument("--eval-games", type=int, default=1000)
     p.add_argument("--max-minutes", type=float, default=0, help="stop cleanly (after a checkpoint) after this long")
+    p.add_argument("--snapshot-every", type=int, default=0,
+                   help="keep the parameters every N timesteps in snapshots/ (0 = never)")
     p.add_argument("--stop-after-flat", type=int, default=0,
                    help="stop once this many evaluations in a row did not beat the best by --flat-tol (0 = never)")
     p.add_argument("--flat-tol", type=float, default=0.05, help="improvement in mean score that counts (points)")
@@ -126,6 +130,11 @@ def main():
             f.write(json.dumps(rec) + "\n")
         print(" ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in rec.items()), flush=True)
         save()
+        prev = rec["timesteps"] - cfg.updates_per_chunk * cfg.num_steps * cfg.num_envs
+        if args.snapshot_every and rec["timesteps"] // args.snapshot_every > prev // args.snapshot_every:
+            (out / "snapshots").mkdir(exist_ok=True)
+            snap = {"params": runner.train_state.params, "update": runner.update}
+            (out / "snapshots" / f"{rec['timesteps']}.msgpack").write_bytes(serialization.to_bytes(snap))
         if args.eval_every and (update // cfg.updates_per_chunk) % args.eval_every == 0:
             run_eval()
             evaluated_at = update

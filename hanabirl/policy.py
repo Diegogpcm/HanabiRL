@@ -23,14 +23,18 @@ from hanabirl.ippo import Config, make_env, make_network
 
 class Policy:
     def __init__(self, run_dir: str | Path, greedy: bool = True, seed: int = 0):
+        """run_dir: a run directory (its latest checkpoint) or one of its snapshots, <run>/snapshots/<steps>.msgpack."""
         run_dir = Path(run_dir)
+        ckpt = run_dir / "checkpoint.msgpack"
+        if run_dir.suffix == ".msgpack":
+            ckpt, run_dir = run_dir, run_dir.parent.parent if run_dir.parent.name == "snapshots" else run_dir.parent
         raw = json.loads((run_dir / "config.json").read_text())
         raw["hidden_sizes"] = tuple(raw["hidden_sizes"])
         self.cfg = Config(**raw)
         env = make_env(self.cfg)
         self.model = make_network(self.cfg, env)
         template = self.model.init(jax.random.PRNGKey(0))
-        saved = serialization.msgpack_restore((run_dir / "checkpoint.msgpack").read_bytes())
+        saved = serialization.msgpack_restore(ckpt.read_bytes())
         self.params = serialization.from_state_dict(template, saved["params"])
         self.update = int(saved["update"])
         self.greedy = greedy

@@ -39,3 +39,16 @@ def test_stop_after_flat(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "stopping" in r.stdout
     assert len((out / "eval.jsonl").read_text().splitlines()) == 3 and updates(out)[-1] == 6
+
+
+def test_snapshots_load_as_policies(tmp_path):
+    from hanabirl.policy import Policy
+
+    out = tmp_path / "run"
+    per_chunk = 8 * 8 * 2
+    r = run(out, "--total-timesteps", str(per_chunk * 4), "--eval-every", "0", "--snapshot-every", str(per_chunk * 2))
+    assert r.returncode == 0, r.stderr
+    snaps = sorted((out / "snapshots").iterdir())
+    assert [s.name for s in snaps] == [f"{per_chunk * 2}.msgpack", f"{per_chunk * 4}.msgpack"]
+    p = Policy(snaps[0])
+    assert p.update == 4 and p.cfg.hidden_sizes == (16,)
