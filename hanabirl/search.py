@@ -36,8 +36,13 @@ def hand_log_prob(env, state, seat, logits, hand):
     """log q(hand) under the slot-by-slot proposal with these logits [hs, C*R]; also the log public weight.
     hand: [hs] card ids, -1 for an empty slot. Returns (log_q, log_p, valid)."""
     hs, ncards = env.hand_size, env.num_colors * env.num_ranks
-    count = unseen_counts(env, state, seat)
     know = state.card_knowledge[seat].reshape(hs, ncards)
+    return hand_log_prob_from(unseen_counts(env, state, seat), know, logits, hand)
+
+
+def hand_log_prob_from(count, know, logits, hand):
+    """hand_log_prob from what it needs: unseen card counts [C*R] and the seat's clue knowledge [hs, C*R]."""
+    hs, ncards = know.shape
 
     def slot(carry, s):
         remaining, log_q, log_p, valid = carry

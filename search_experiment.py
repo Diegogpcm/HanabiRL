@@ -53,6 +53,41 @@ def load_reweight(env, policy, path, K):
     return collect, scorer, params
 
 
+def load_seq_belief(env, path):
+    from hanabirl.belief_seq import SeqBeliefNet
+    cfg = json.loads((Path(path) / "config.json").read_text())
+    net = SeqBeliefNet(env.hand_size, env.num_colors * env.num_ranks, cfg["hidden"])
+    template = net.init(jax.random.PRNGKey(0), net.initial_carry(1), jnp.zeros((1, 1, env.obs_size)),
+                        jnp.ones((1, 1), bool))
+    return net, serialization.from_bytes(template, (Path(path) / "seq_belief.msgpack").read_bytes())
+
+
+def train_seq(args):
+    """Train the recurrent belief of hanabirl/belief_seq.py."""
+    from hanabirl.belief_seq import make_seq_trainer
+    policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)
+    sp = SelfPlay(env, policy, args.games)
+    net, init, iterate = make_seq_trainer(env, policy, sp, args.steps, args.hidden, args.lr,
+                                          args.iters if args.lr_decay else 0)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps(vars(args), indent=2))
+    ts, runner = init(jax.random.PRNGKey(args.seed))
+    t0, log, acc = time.time(), out / "train.jsonl", []
+    for it in range(1, args.iters + 1):
+        ts, runner, m = iterate(ts, runner)
+        acc.append(m)
+        if it % args.log_every == 0 or it == args.iters:
+            rec = {"iter": it, "secs": round(time.time() - t0, 1),
+                   **{k: float(np.mean([float(a[k]) for a in acc])) for k in acc[0]}}
+            acc = []
+            print(json.dumps(rec), flush=True)
+            with open(log, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            (out / "seq_belief.msgpack").write_bytes(serialization.to_bytes(ts.params))
+
+
 def train_reweight(args):
     """Train the world scorer of hanabirl/reweight.py on states from greedy blueprint self-play."""
     policy = Policy(args.blueprint)
@@ -222,11 +257,14 @@ def decisions(args):
     sp = SelfPlay(env, policy, args.games)
     hs, ncards = env.hand_size, env.num_colors * env.num_ranks
     samplers = [("clue", None, True)]
-    reweights = []
+    reweights, seqs = [], []
     for spec in args.belief or []:
         mode, path = spec.split("=")
         if (Path(path) / "reweight.msgpack").exists():  # train-reweight directory, any label
             reweights.append((mode, path))
+            continue
+        if (Path(path) / "seq_belief.msgpack").exists():  # train-seq directory (recurrent belief), any label
+            seqs.append((mode, *load_seq_belief(env, path)))
             continue
         samplers.append((mode, load_belief(env, path), mode == "importance"))
     play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
@@ -249,6 +287,28 @@ def decisions(args):
             legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
             return choose(qhat, legal, a_bp, ok)
         return jax.jit(lambda *xs: batched_map(one, xs, K))
+
+    def make_given(K):
+        """Search with a belief whose logits [hs, C*R] are given per game (recurrent beliefs), plain average."""
+        def one(key, obs_a, state, a_bp, logits):
+            actor, seat = actor_and_seat(env, state)
+            hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, K)
+            q = ev.world_values(policy.params, key, state, seat, actor, hands)
+            qhat, ok = combine(q, log_q, log_p, valid, False)
+            legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
+            return choose(qhat, legal, a_bp, ok)
+        return jax.jit(lambda *xs: batched_map(one, xs, K))
+
+    def seq_stepper(net):
+        """Advance a recurrent belief by one turn for every agent: carry [G*N], obs dict, resets [G] -> carry, logits
+        [G, N, hs, C*R]."""
+        def step(params, carry, obs, resets):
+            o = jnp.stack([obs[a] for a in env.agents], 1)  # [G, N, D]
+            G, N = o.shape[:2]
+            r = jnp.broadcast_to(resets[:, None], (G, N)).reshape(1, G * N)
+            carry, logits = net.apply(params, carry, o.reshape(1, G * N, -1), r)
+            return carry, logits[0].reshape(G, N, hs, ncards)
+        return jax.jit(step)
 
     def make_reweight(path, K):
         collect, scorer, params = load_reweight(env, policy, path, K)
@@ -282,15 +342,24 @@ def decisions(args):
     fns.update({(name, K): make_reweight(path, K) for name, path in reweights for K in args.Ks})
     if args.hand_oracle:
         fns.update({("hand oracle", K): hand_oracle(K) for K in args.Ks})
+    given = {K: make_given(K) for K in args.Ks} if seqs else {}
+    seq_state = {name: [seq_stepper(net), params, net.initial_carry(args.games * env.num_agents), None]
+                 for name, net, params in seqs}
+
+    def advance_seqs(obs, resets):
+        for v in seq_state.values():
+            v[2], v[3] = v[0](v[1], v[2], obs, resets)
 
     key = jax.random.PRNGKey(args.seed)
     key, k0 = jax.random.split(key)
     obs, state = sp.reset(k0)
-    stats = {(n, K, d): [] for n, K in fns for d in args.deltas}
+    advance_seqs(obs, jnp.ones(args.games, bool))
+    stats = {(n, K, d): [] for n, K in list(fns) + [(n, K) for n in seq_state for K in args.Ks] for d in args.deltas}
     stats.update({("blueprint", 0, None): [], ("oracle", 0, None): []})
     for step in range(args.steps):
         key, k_play, k_eval = jax.random.split(key, 3)
-        obs, state, _, _ = play(k_play, obs, state)
+        obs, state, _, done = play(k_play, obs, state)
+        advance_seqs(obs, done)
         if step < 10:
             continue  # let the games spread over turns
         acts = sp.blueprint_actions(policy.params, obs, state)
@@ -303,8 +372,13 @@ def decisions(args):
         stats[("oracle", 0, None)].append(np.stack([np.asarray(best - r_bp), np.zeros(args.games),
                                               np.asarray(jnp.argmax(r, -1) != a_bp, np.float32)]))
         obs_a = actor_obs(env, obs, actor)
-        for (name, K), fn in fns.items():
-            chs = fn(jax.random.split(k_eval, args.games), obs_a, state, a_bp)  # [G, nD]
+        calls = [((name, K), lambda keys, fn=fn: fn(keys, obs_a, state, a_bp)) for (name, K), fn in fns.items()]
+        for name, v in seq_state.items():
+            logits = jnp.take_along_axis(v[3], actor[:, None, None, None], 1)[:, 0]  # the actor's belief
+            calls += [((name, K), lambda keys, K=K, logits=logits: given[K](keys, obs_a, state, a_bp, logits))
+                      for K in args.Ks]
+        for (name, K), call in calls:
+            chs = call(jax.random.split(k_eval, args.games))  # [G, nD]
             for i, d in enumerate(args.deltas):
                 ch = chs[:, i]
                 r_ch = jnp.take_along_axis(r, ch[:, None], 1)[:, 0]
@@ -451,6 +525,17 @@ def main():
     dq.add_argument("--delta", "--deltas", dest="deltas", type=float, nargs="+", default=[0.0],
                     help="deviate from the blueprint only if Q gains more; several thresholds share one search")
     dq.add_argument("--hand-oracle", action="store_true", help="also search with the true own hand (upper bound)")
+    sq = sub.add_parser("train-seq", help="recurrent belief over the game history (hanabirl/belief_seq.py)")
+    sq.add_argument("--blueprint", required=True)
+    sq.add_argument("--out", required=True)
+    sq.add_argument("--iters", type=int, default=20000)
+    sq.add_argument("--games", type=int, default=256)
+    sq.add_argument("--steps", type=int, default=32, help="turns per rollout (back-propagation length)")
+    sq.add_argument("--hidden", type=int, default=512)
+    sq.add_argument("--lr", type=float, default=3e-4)
+    sq.add_argument("--lr-decay", action="store_true")
+    sq.add_argument("--seed", type=int, default=0)
+    sq.add_argument("--log-every", type=int, default=250)
     r = sub.add_parser("train-reweight", help="value-trained reweighting of sampled worlds (hanabirl/reweight.py)")
     r.add_argument("--blueprint", required=True)
     r.add_argument("--out", required=True)
@@ -479,7 +564,7 @@ def main():
     dq.add_argument("--results")
     args = p.parse_args()
     {"train": train, "eval": evaluate, "decisions": decisions, "ceiling": ceiling,
-     "train-reweight": train_reweight}[args.cmd](args)
+     "train-reweight": train_reweight, "train-seq": train_seq}[args.cmd](args)
 
 
 if __name__ == "__main__":

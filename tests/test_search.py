@@ -206,3 +206,37 @@ def test_reweighting_starts_as_importance_search_and_learns(blueprint_dir, tmp_p
     recs = [json.loads(l) for l in res.read_text().splitlines()]
     assert {"clue", "value", "lik", "hand oracle", "blueprint", "oracle"} <= {r["sampler"] for r in recs}
     assert {r["delta"] for r in recs if r["sampler"] == "lik"} == {0.0, 0.1}
+
+
+def test_recurrent_belief_labels_train_and_search(blueprint_dir, tmp_path):
+    """Labels per agent agree with hand_log_prob at that agent's seat (also with shuffled seats); train-seq runs and
+    its belief is used by `decisions`."""
+    import json
+    import types
+
+    from hanabirl.belief_seq import agent_seats, labels
+    from hanabirl.search import hand_log_prob, hand_log_prob_from
+    from search_experiment import decisions, train_seq
+
+    env = jaxmarl.make("hanabi", num_agents=3)
+    logits = jax.random.normal(jax.random.PRNGKey(0), (env.hand_size, 25))
+    for i, state in enumerate(random_states(env, 6, n=5)):
+        state = state.replace(seat_order=jnp.asarray(np.random.default_rng(i).permutation(3)))
+        count, know, hand = labels(env, state)
+        for agent in range(3):
+            seat = int(agent_seats(state)[agent])
+            assert int(state.seat_order[seat]) == agent
+            a = hand_log_prob_from(count[agent], know[agent], logits, hand[agent])
+            b = hand_log_prob(env, state, seat, logits, true_hand(env, state, seat))
+            np.testing.assert_allclose(np.asarray(a[:2]), np.asarray(b[:2]), rtol=1e-5)
+            assert bool(a[2])
+
+    out = tmp_path / "seq"
+    train_seq(types.SimpleNamespace(blueprint=str(blueprint_dir), out=str(out), iters=3, games=4, steps=6, hidden=16,
+                                    lr=1e-3, lr_decay=False, seed=0, log_every=1))
+    rec = json.loads((out / "train.jsonl").read_text().splitlines()[-1])
+    assert np.isfinite(rec["loss"]) and np.isclose(rec["valid"], 1.0)
+    res = tmp_path / "d.jsonl"
+    decisions(types.SimpleNamespace(blueprint=str(blueprint_dir), belief=[f"seq={out}"], Ks=[2], deltas=[0.0],
+                                    hand_oracle=False, games=4, steps=12, seed=0, results=str(res)))
+    assert "seq" in {json.loads(l)["sampler"] for l in res.read_text().splitlines()}
