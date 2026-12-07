@@ -23,7 +23,7 @@ import jaxmarl
 from hanabirl.ippo import make_env
 from hanabirl.belief import MODES, BeliefNet, SelfPlay, actor_obs, make_belief_trainer
 from hanabirl.policy import Policy
-from hanabirl.reweight import WorldScorer, make_collector, make_reweight_trainer, weighted_values
+from hanabirl.reweight import WorldScorer, batched_map, make_collector, make_reweight_trainer, weighted_values
 from hanabirl.search import Evaluator, actor_and_seat, combine, sample_hands, true_hand
 
 
@@ -240,7 +240,7 @@ def decisions(args):
             legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
             best = jnp.argmax(jnp.where(legal, qhat, -jnp.inf))
             return jnp.where(ok & (qhat[best] - qhat[a_bp] > args.delta), best, a_bp)
-        return jax.jit(jax.vmap(one))
+        return jax.jit(lambda *xs: batched_map(one, xs, K))
 
     def make_reweight(path, K):
         collect, scorer, params = load_reweight(env, policy, path, K)
@@ -266,7 +266,7 @@ def decisions(args):
             q = jnp.where(legal, q, -jnp.inf)
             best = jnp.argmax(q)
             return jnp.where(q[best] - q[a_bp] > args.delta, best, a_bp)
-        return jax.jit(jax.vmap(one))
+        return jax.jit(lambda *xs: batched_map(one, xs, K))
 
     def truth(key, state):
         actor, _ = actor_and_seat(env, state)

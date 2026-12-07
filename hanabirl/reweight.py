@@ -59,6 +59,11 @@ def weighted_values(scorer, params, item):
     return (w[:, None] * item["q"]).sum(0), w
 
 
+def batched_map(fn, xs, K, worlds=1024):
+    """vmap of fn over the leading axis, in chunks of about `worlds` sampled worlds (K per state) to bound memory."""
+    return jax.lax.map(lambda x: fn(*x), xs, batch_size=max(1, worlds // K))
+
+
 def make_collector(env, policy, K, proposal=None):
     """collect(key, obs_a [G, D], state [G]) -> batch of what scoring and training need, per state.
 
@@ -85,7 +90,7 @@ def make_collector(env, policy, K, proposal=None):
 
     def collect(key, obs_a, state, truth=True):
         keys = jax.random.split(key, obs_a.shape[0])
-        return jax.vmap(lambda k, o, s: one(k, o, s, truth))(keys, obs_a, state)
+        return batched_map(lambda k, o, s: one(k, o, s, truth), (keys, obs_a, state), K)
 
     return collect
 
