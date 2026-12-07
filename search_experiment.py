@@ -23,7 +23,77 @@ import jaxmarl
 from hanabirl.ippo import make_env
 from hanabirl.belief import MODES, BeliefNet, SelfPlay, actor_obs, make_belief_trainer
 from hanabirl.policy import Policy
+from hanabirl.reweight import WorldScorer, make_collector, make_reweight_trainer, weighted_values
 from hanabirl.search import Evaluator, actor_and_seat, combine, sample_hands, true_hand
+
+
+def load_belief(env, path):
+    net = BeliefNet(env.hand_size, env.num_colors * env.num_ranks)
+    template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, env.obs_size)))
+    return net, serialization.from_bytes(template, (Path(path) / "belief.msgpack").read_bytes())
+
+
+def load_reweight(env, policy, path, K):
+    """(collect, scorer, params) of a train-reweight directory, collecting K worlds with its proposal."""
+    cfg = json.loads((Path(path) / "config.json").read_text())
+    proposal = load_belief(env, cfg["proposal"]) if cfg["proposal"] else None
+    collect = make_collector(env, policy, K, proposal)
+    scorer = WorldScorer(cfg["hidden"])
+    hs, ncards, A = env.hand_size, env.num_colors * env.num_ranks, int(env.num_moves)
+    template = scorer.init(jax.random.PRNGKey(0), jnp.zeros(env.obs_size), jnp.zeros((K, hs, ncards)),
+                           jnp.zeros((K, A)), jnp.ones(A, bool))
+    params = serialization.from_bytes(template, (Path(path) / "reweight.msgpack").read_bytes())
+    return collect, scorer, params
+
+
+def train_reweight(args):
+    """Train the world scorer of hanabirl/reweight.py on states from greedy blueprint self-play."""
+    policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)
+    proposal = load_belief(env, args.proposal) if args.proposal else None
+    collect = jax.jit(make_collector(env, policy, args.K, proposal))
+    scorer = WorldScorer(args.hidden)
+    init, train_step, stats = make_reweight_trainer(scorer, args.lr, centred=not args.uncentred)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps(vars(args), indent=2))
+    sp = SelfPlay(env, policy, args.games)
+    play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
+    bp_actions = jax.jit(lambda o, s: sp.blueprint_actions(policy.params, o, s))
+    key = jax.random.PRNGKey(args.seed)
+    key, k0, k1 = jax.random.split(key, 3)
+    obs, state = sp.reset(k1)
+    for _ in range(int(np.random.default_rng(args.seed).integers(20, 60))):  # spread the games over turns
+        key, k = jax.random.split(key)
+        obs, state, _, _ = play(k, obs, state)
+
+    def batch_at(key, obs, state):
+        actor, _ = jax.vmap(lambda s: actor_and_seat(env, s))(state)
+        a_bp = jnp.take_along_axis(bp_actions(obs, state), actor[:, None], 1)[:, 0]
+        return collect(key, actor_obs(env, obs, actor), state), a_bp
+
+    key, k = jax.random.split(key)
+    batch, a_bp = batch_at(k, obs, state)
+    ts = init(k0, jax.tree.map(lambda x: x[0], batch))
+    t0, log, acc = time.time(), out / "train.jsonl", []
+    for it in range(1, args.iters + 1):
+        # held-out statistics on the fresh batch, before training on it
+        acc.append({k: float(v) for k, v in stats(ts.params, batch, a_bp).items()})
+        for _ in range(args.epochs):
+            ts, _ = train_step(ts, batch)
+        for _ in range(args.play):
+            key, k = jax.random.split(key)
+            obs, state, _, _ = play(k, obs, state)
+        key, k = jax.random.split(key)
+        batch, a_bp = batch_at(k, obs, state)
+        if it % args.log_every == 0 or it == args.iters:
+            rec = {"iter": it, "secs": round(time.time() - t0, 1),
+                   **{k: float(np.mean([a[k] for a in acc])) for k in acc[0]}}
+            acc = []
+            print(json.dumps(rec), flush=True)
+            with open(log, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            (out / "reweight.msgpack").write_bytes(serialization.to_bytes(ts.params))
 
 
 def train(args):
@@ -150,8 +220,12 @@ def decisions(args):
     net = BeliefNet(hs, ncards)
     template = net.init(jax.random.PRNGKey(0), jnp.zeros((1, env.obs_size)))
     samplers = [("clue", None, True)]
+    reweights = []
     for spec in args.belief or []:
         mode, path = spec.split("=")
+        if (Path(path) / "reweight.msgpack").exists():  # train-reweight directory, any label
+            reweights.append((mode, path))
+            continue
         q = serialization.from_bytes(template, (Path(path) / "belief.msgpack").read_bytes())
         samplers.append((mode, q, mode == "importance"))
     play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
@@ -168,6 +242,32 @@ def decisions(args):
             return jnp.where(ok & (qhat[best] - qhat[a_bp] > args.delta), best, a_bp)
         return jax.jit(jax.vmap(one))
 
+    def make_reweight(path, K):
+        collect, scorer, params = load_reweight(env, policy, path, K)
+
+        def fn(keys, obs_a, state, a_bp):
+            batch = collect(keys[0], obs_a, state, truth=False)
+
+            def one(item, b):
+                qhat, _ = weighted_values(scorer, params, item)
+                qhat = jnp.where(item["legal"], qhat, -jnp.inf)
+                best = jnp.argmax(qhat)
+                return jnp.where(item["valid"].any() & (qhat[best] - qhat[b] > args.delta), best, b)
+            return jax.vmap(one)(batch, a_bp)
+        return jax.jit(fn)
+
+    def hand_oracle(K):
+        """Knows its own hand (not the deck order): K reshuffled decks, plain average."""
+        def one(key, obs_a, state, a_bp):
+            actor, seat = actor_and_seat(env, state)
+            hands = jnp.broadcast_to(true_hand(env, state, seat), (K, hs))
+            q = ev.world_values(policy.params, key, state, seat, actor, hands).mean(0)
+            legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
+            q = jnp.where(legal, q, -jnp.inf)
+            best = jnp.argmax(q)
+            return jnp.where(q[best] - q[a_bp] > args.delta, best, a_bp)
+        return jax.jit(jax.vmap(one))
+
     def truth(key, state):
         actor, _ = actor_and_seat(env, state)
         r = ev.action_values(policy.params, key, state, actor)
@@ -175,6 +275,9 @@ def decisions(args):
         return jnp.where(legal, r, -jnp.inf)
     truth = jax.jit(jax.vmap(truth))
     fns = {(name, K): make(qp, imp, K) for name, qp, imp in samplers for K in args.Ks}
+    fns.update({(name, K): make_reweight(path, K) for name, path in reweights for K in args.Ks})
+    if args.hand_oracle:
+        fns.update({("hand oracle", K): hand_oracle(K) for K in args.Ks})
 
     key = jax.random.PRNGKey(args.seed)
     key, k0 = jax.random.split(key)
@@ -202,7 +305,8 @@ def decisions(args):
                                               np.asarray(ch != a_bp, np.float32)]))
     for (name, K), v in stats.items():
         v = np.concatenate(v, 1)  # [3, n]
-        rec = {"blueprint": Path(args.blueprint).name, "sampler": name, "K": K, "delta": args.delta,
+        rec = {"blueprint": Path(args.blueprint).name, "players": env.num_agents, "sampler": name, "K": K,
+               "delta": args.delta,
                "decisions": v.shape[1], "gain": float(v[0].mean()), "gain_sem": float(v[0].std() / math.sqrt(v.shape[1])),
                "regret": float(v[1].mean()), "deviation_rate": float(v[2].mean())}
         print(json.dumps(rec), flush=True)
@@ -336,6 +440,21 @@ def main():
     dq.add_argument("--belief", nargs="*", help="mode=directory, e.g. likelihood=outputs/q/likelihood")
     dq.add_argument("--Ks", type=int, nargs="+", default=[4, 16, 64])
     dq.add_argument("--delta", type=float, default=0.0)
+    dq.add_argument("--hand-oracle", action="store_true", help="also search with the true own hand (upper bound)")
+    r = sub.add_parser("train-reweight", help="value-trained reweighting of sampled worlds (hanabirl/reweight.py)")
+    r.add_argument("--blueprint", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--proposal", help="belief directory used as the proposal (default: clue-only, importance base)")
+    r.add_argument("--K", type=int, default=16)
+    r.add_argument("--hidden", type=int, default=256)
+    r.add_argument("--iters", type=int, default=3000)
+    r.add_argument("--games", type=int, default=256)
+    r.add_argument("--epochs", type=int, default=4, help="gradient steps per batch of states")
+    r.add_argument("--play", type=int, default=1, help="self-play turns between batches")
+    r.add_argument("--lr", type=float, default=3e-4)
+    r.add_argument("--uncentred", action="store_true", help="plain squared error (default: centred per state)")
+    r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--log-every", type=int, default=50)
     c = sub.add_parser("ceiling", help="gain over the blueprint from knowing the own hand (and the deck)")
     c.add_argument("--blueprint", required=True)
     c.add_argument("--Ks", type=int, nargs="+", default=[1, 4, 16])
@@ -349,7 +468,8 @@ def main():
     dq.add_argument("--seed", type=int, default=2)
     dq.add_argument("--results")
     args = p.parse_args()
-    {"train": train, "eval": evaluate, "decisions": decisions, "ceiling": ceiling}[args.cmd](args)
+    {"train": train, "eval": evaluate, "decisions": decisions, "ceiling": ceiling,
+     "train-reweight": train_reweight}[args.cmd](args)
 
 
 if __name__ == "__main__":

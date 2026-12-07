@@ -154,3 +154,50 @@ def test_ceiling_runs_and_full_oracle_bounds_hand_oracle(blueprint_dir, tmp_path
     full, hand = recs[0], recs[1:]
     assert full["who"] == "full oracle" and full["gain"] >= 0
     assert all(h["gain"] <= full["gain"] + 1e-6 for h in hand)
+
+
+def test_reweighting_starts_as_importance_search_and_learns(blueprint_dir, tmp_path):
+    """The scorer starts at zero (weights = clue-only importance weights), never reads the hidden hand, trains, and
+    its directory evaluates through `decisions` next to the hand oracle."""
+    import json
+    import types
+
+    from hanabirl.policy import Policy
+    from hanabirl.reweight import WorldScorer, make_collector, make_reweight_trainer, weighted_values
+    from search_experiment import decisions, train_reweight
+
+    policy = Policy(blueprint_dir)
+    env = jaxmarl.make("hanabi", num_agents=2)
+    states = random_states(env, 5, n=4)
+    state = jax.tree.map(lambda *x: jnp.stack(x), *states)
+    obs_a = jnp.zeros((4, env.obs_size))
+    collect = jax.jit(make_collector(env, policy, 6))
+    batch = collect(jax.random.PRNGKey(0), obs_a, state)
+    scorer = WorldScorer(32)
+    init, train_step, stats = make_reweight_trainer(scorer)
+    ts = init(jax.random.PRNGKey(1), jax.tree.map(lambda x: x[0], batch))
+    item = jax.tree.map(lambda x: x[0], batch)
+    qhat, _ = weighted_values(scorer, ts.params, item)
+    expect, _ = combine(item["q"], -item["base"], jnp.zeros(6), item["valid"], importance=True)
+    np.testing.assert_allclose(np.asarray(qhat), np.asarray(expect), rtol=1e-5, atol=1e-5)
+    # same knowledge, other real hand: same batch apart from the truth
+    other = jax.tree.map(lambda *x: jnp.stack(x), *[resample_hand(env, jax.random.PRNGKey(9 + i), s)[0]
+                                                    for i, s in enumerate(states)])
+    b2 = collect(jax.random.PRNGKey(0), obs_a, other)
+    for k in ("hands_oh", "q", "base", "valid", "legal"):
+        np.testing.assert_allclose(np.asarray(batch[k], np.float32), np.asarray(b2[k], np.float32), atol=1e-5)
+    l0 = None
+    for _ in range(20):
+        ts, l = train_step(ts, batch)
+        l0 = float(l) if l0 is None else l0
+    assert float(l) < l0
+
+    out = tmp_path / "rw"
+    train_reweight(types.SimpleNamespace(blueprint=str(blueprint_dir), out=str(out), proposal=None, K=2, hidden=16,
+                                         iters=2, games=4, epochs=1, play=1, lr=1e-3, uncentred=False, seed=0,
+                                         log_every=1))
+    res = tmp_path / "d.jsonl"
+    decisions(types.SimpleNamespace(blueprint=str(blueprint_dir), belief=[f"value={out}"], Ks=[2], delta=0.0,
+                                    hand_oracle=True, games=4, steps=12, seed=0, results=str(res)))
+    names = {json.loads(l)["sampler"] for l in res.read_text().splitlines()}
+    assert {"clue", "value", "hand oracle", "blueprint", "oracle"} <= names
