@@ -82,13 +82,16 @@ def actor_obs(env, obs, actor):
     return jnp.take_along_axis(stacked, actor[:, None, None], 1)[:, 0]
 
 
-def make_belief_trainer(env, policy, mode: str, K: int = 8, lr: float = 3e-4, hidden=(512, 512)):
+def make_belief_trainer(env, policy, mode: str, K: int = 8, lr: float = 3e-4, hidden=(512, 512),
+                        decay_steps: int = 0):
+    """decay_steps > 0: cosine decay of the learning rate to 0 over that many steps."""
     assert mode in MODES, mode
     hs, ncards = env.hand_size, env.num_colors * env.num_ranks
     net = BeliefNet(hs, ncards, tuple(hidden))
     ev = Evaluator(env, policy)
     bp = policy.params
-    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(lr))
+    schedule = optax.cosine_decay_schedule(lr, decay_steps) if decay_steps else lr
+    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(schedule))
 
     def init(key, init_params=None):
         params = init_params if init_params is not None else net.init(key, jnp.zeros((1, env.obs_size)))

@@ -164,7 +164,7 @@ def test_reweighting_starts_as_importance_search_and_learns(blueprint_dir, tmp_p
 
     from hanabirl.policy import Policy
     from hanabirl.reweight import WorldScorer, make_collector, make_reweight_trainer, weighted_values
-    from search_experiment import decisions, train_reweight
+    from search_experiment import decisions, train, train_reweight
 
     policy = Policy(blueprint_dir)
     env = jaxmarl.make("hanabi", num_agents=2)
@@ -196,8 +196,13 @@ def test_reweighting_starts_as_importance_search_and_learns(blueprint_dir, tmp_p
     train_reweight(types.SimpleNamespace(blueprint=str(blueprint_dir), out=str(out), proposal=None, K=2, hidden=16,
                                          iters=2, games=4, epochs=1, play=1, lr=1e-3, uncentred=False, seed=0,
                                          log_every=1))
+    lik = tmp_path / "lik"  # a belief of a non-default size, with learning-rate decay
+    train(types.SimpleNamespace(blueprint=str(blueprint_dir), mode="likelihood", out=str(lik), init=None, iters=2,
+                                games=4, K=2, lr=1e-3, lr_decay=True, hidden=[16], seed=0, log_every=1))
     res = tmp_path / "d.jsonl"
-    decisions(types.SimpleNamespace(blueprint=str(blueprint_dir), belief=[f"value={out}"], Ks=[2], delta=0.0,
-                                    hand_oracle=True, games=4, steps=12, seed=0, results=str(res)))
-    names = {json.loads(l)["sampler"] for l in res.read_text().splitlines()}
-    assert {"clue", "value", "hand oracle", "blueprint", "oracle"} <= names
+    decisions(types.SimpleNamespace(blueprint=str(blueprint_dir), belief=[f"value={out}", f"lik={lik}"], Ks=[2],
+                                    deltas=[0.0, 0.1], hand_oracle=True, games=4, steps=12, seed=0,
+                                    results=str(res)))
+    recs = [json.loads(l) for l in res.read_text().splitlines()]
+    assert {"clue", "value", "lik", "hand oracle", "blueprint", "oracle"} <= {r["sampler"] for r in recs}
+    assert {r["delta"] for r in recs if r["sampler"] == "lik"} == {0.0, 0.1}
