@@ -240,3 +240,40 @@ def test_recurrent_belief_labels_train_and_search(blueprint_dir, tmp_path):
     decisions(types.SimpleNamespace(blueprint=str(blueprint_dir), belief=[f"seq={out}"], Ks=[2], deltas=[0.0],
                                     hand_oracle=False, games=4, steps=12, seed=0, results=str(res)))
     assert "seq" in {json.loads(l)["sampler"] for l in res.read_text().splitlines()}
+
+
+def test_full_game_search_and_belief_nll(blueprint_dir, tmp_path):
+    """eval plays whole games with every searcher kind; with an unreachable threshold search never deviates and every
+    game matches the blueprint's (same deals for the same seed). belief-nll scores beliefs on the same states."""
+    import json
+    import types
+
+    from search_experiment import belief_nll, evaluate, train, train_seq
+
+    lik, seq = tmp_path / "lik", tmp_path / "seq"
+    train(types.SimpleNamespace(blueprint=str(blueprint_dir), mode="likelihood", out=str(lik), init=None, iters=2,
+                                games=4, K=2, lr=1e-3, lr_decay=False, hidden=[16], seed=0, log_every=1))
+    train_seq(types.SimpleNamespace(blueprint=str(blueprint_dir), out=str(seq), iters=2, games=4, steps=4, hidden=16,
+                                    lr=1e-3, lr_decay=False, seed=0, log_every=1))
+    res = tmp_path / "e.jsonl"
+    run = lambda mode, belief=None, delta=0.0, all_search=False: evaluate(types.SimpleNamespace(
+        blueprint=str(blueprint_dir), mode=mode, belief=belief, K=2, delta=delta, all_search=all_search, games=6,
+        worlds=4, seed=3, results=str(res)))
+    run("none")
+    run("seq", str(seq), delta=1e9)
+    run("likelihood", str(lik), delta=1e9, all_search=True)
+    run("seq", str(seq))
+    run("hand-oracle")
+    run("clue", all_search=True)
+    recs = [json.loads(l) for l in res.read_text().splitlines()]
+    assert all(r["unfinished"] == 0 and 0 <= r["mean_score"] <= 25 for r in recs)
+    assert recs[1]["scores"] == recs[0]["scores"] == recs[2]["scores"]
+    assert recs[1]["deviations_per_game"] == 0 == recs[2]["deviations_per_game"]
+
+    out = tmp_path / "nll.jsonl"
+    belief_nll(types.SimpleNamespace(blueprint=str(blueprint_dir), belief=[f"ff={lik}", f"seq={seq}"], games=4,
+                                     steps=12, burn_in=2, seed=0, results=str(out)))
+    recs = {r["belief"]: r for r in map(json.loads, out.read_text().splitlines())}
+    assert set(recs) == {"clue", "ff", "seq"}
+    assert all(np.isfinite(r["nll_all"]) and r["nll_actor"] > 0 for r in recs.values())
+    assert recs["clue"]["states_actor"] * 2 == recs["clue"]["states_all"]

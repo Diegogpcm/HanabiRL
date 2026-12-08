@@ -175,41 +175,69 @@ def train(args):
 
 
 def evaluate(args):
+    """Full games in which search picks the moves of one player per game (single-agent search, as in SPARTA): the
+    player at seat g mod N in game g; every other player is the plain blueprint. With --all-search every player
+    searches (the simulated partners still play the blueprint, so that breaks the search's assumption; use delta > 0).
+    Games with the same --seed have the same deals in every mode, so scores can be compared game by game."""
     policy = Policy(args.blueprint)
     env = make_env(policy.cfg)  # as many players as the blueprint was trained for
     ev = Evaluator(env, policy)
     sp = SelfPlay(env, policy, args.games)
     hs, ncards = env.hand_size, env.num_colors * env.num_ranks
-    net, q_params = load_belief(env, args.belief) if args.mode in MODES else (None, None)
-    importance = args.mode in ("clue", "importance")
-    G, noop = args.games, int(env.num_moves) - 1
-    # agent index that searches in each game (rotating over seats), or every agent with --all-search; the simulated
-    # partners always play the blueprint, so searching with all players breaks that assumption a little (use delta > 0)
-    searcher = jnp.arange(G) % env.num_agents
+    G, N, noop = args.games, env.num_agents, int(env.num_moves) - 1
+    mode = args.mode
+    ff = load_belief(env, args.belief) if mode in MODES else None
+    seq = load_seq_belief(env, args.belief) if mode == "seq" else None
+    importance = mode in ("clue", "importance")
+    # seat 0 moves first and the games advance in lockstep, so at most ceil(G / N) games have their searcher to move
+    M = G if args.all_search else -(-G // N)
+    seat_of_searcher = jnp.arange(G) % N
 
-    def search_one(key, obs_a, state, a_bp):
+    def search_one(key, obs_a, state, a_bp, logits):
         actor, seat = actor_and_seat(env, state)
-        logits = net.apply(q_params, obs_a) if q_params is not None else jnp.zeros((hs, ncards))
-        hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, args.K)
-        q = ev.world_values(policy.params, key, state, seat, actor, hands)
-        qhat, ok = combine(q, log_q, log_p, valid, importance)
         legal = jnp.stack([env.get_legal_moves(state)[a] for a in env.agents])[actor] > 0
-        best = jnp.argmax(jnp.where(legal, qhat, -jnp.inf))
+        if mode == "hand-oracle":  # knows its own hand (not the deck order): K reshuffled decks
+            hands = jnp.broadcast_to(true_hand(env, state, seat), (args.K, hs))
+            qhat, ok = ev.world_values(policy.params, key, state, seat, actor, hands).mean(0), jnp.array(True)
+        else:
+            hands, log_q, log_p, valid = sample_hands(env, key, state, seat, logits, args.K)
+            q = ev.world_values(policy.params, key, state, seat, actor, hands)
+            qhat, ok = combine(q, log_q, log_p, valid, importance)
+        qhat = jnp.where(legal, qhat, -jnp.inf)
+        best = jnp.argmax(qhat)
         return jnp.where(ok & (qhat[best] - qhat[a_bp] > args.delta), best, a_bp)
 
+    def seq_step(carry, obs, resets):
+        o = jnp.stack([obs[a] for a in env.agents], 1)  # [G, N, D]
+        r = jnp.broadcast_to(resets[:, None], (G, N)).reshape(1, G * N)
+        carry, logits = seq[0].apply(seq[1], carry, o.reshape(1, G * N, -1), r)
+        return carry, logits[0].reshape(G, N, hs, ncards)
+
     @jax.jit
-    def turn(key, obs, state, finished, fireworks, lives, deviations):
+    def turn(key, obs, state, finished, fireworks, lives, deviations, carry, seq_logits):
         acts = sp.blueprint_actions(policy.params, obs, state)  # [G, N]
-        actor, _ = jax.vmap(lambda s: actor_and_seat(env, s))(state)
+        actor, seat = jax.vmap(lambda s: actor_and_seat(env, s))(state)
         a_bp = jnp.take_along_axis(acts, actor[:, None], 1)[:, 0]
-        if args.mode != "none":
+        overflow = jnp.array(0)
+        if mode != "none":
             k_s, key = jax.random.split(key)
-            chosen = jax.vmap(search_one)(jax.random.split(k_s, G), actor_obs(env, obs, actor), state, a_bp)
-            chosen = jnp.where((actor == searcher) | args.all_search, chosen, a_bp)
+            obs_a = actor_obs(env, obs, actor)
+            if ff is not None:
+                logits = ff[0].apply(ff[1], obs_a)
+            elif seq is not None:
+                logits = jnp.take_along_axis(seq_logits, actor[:, None, None, None], 1)[:, 0]
+            else:
+                logits = jnp.zeros((G, hs, ncards))
+            searching = ~finished & ((seat == seat_of_searcher) | args.all_search)
+            idx = jnp.nonzero(searching, size=M, fill_value=G)[0]
+            overflow = jnp.maximum(searching.sum() - M, 0)
+            take = lambda x: jnp.take(x, idx, axis=0, mode="clip")
+            xs = (jax.random.split(k_s, M), take(obs_a), jax.tree.map(take, state), take(a_bp), take(logits))
+            chosen = a_bp.at[idx].set(batched_map(search_one, xs, args.K, args.worlds), mode="drop")
         else:
             chosen = a_bp
         deviations = deviations + ((chosen != a_bp) & ~finished)
-        acts = jnp.where(jnp.arange(len(env.agents))[None] == actor[:, None], chosen[:, None], noop)
+        acts = jnp.where(jnp.arange(N)[None] == actor[:, None], chosen[:, None], noop)
         dict_acts = {a: acts[:, i] for i, a in enumerate(env.agents)}
         obs2, state2, _, done, _ = jax.vmap(env.step_env)(jax.random.split(key, G), state, dict_acts)
         d = done["__all__"]
@@ -219,24 +247,32 @@ def evaluate(args):
         keep = lambda n, o: jnp.where(finished.reshape((-1,) + (1,) * (n.ndim - 1)), o, n)
         obs2 = jax.tree.map(keep, obs2, obs)
         state2 = jax.tree.map(keep, state2, state)
-        return obs2, state2, finished | d, fireworks, lives, deviations
+        if seq is not None:
+            carry, seq_logits = seq_step(carry, obs2, jnp.zeros(G, bool))
+        return obs2, state2, finished | d, fireworks, lives, deviations, carry, seq_logits, overflow
 
     key = jax.random.PRNGKey(args.seed)
     key, k0 = jax.random.split(key)
     obs, state = sp.reset(k0)
     finished = jnp.zeros(G, bool)
     fireworks, lives, deviations = jnp.zeros(G), jnp.zeros(G), jnp.zeros(G)
+    if seq is not None:
+        carry, seq_logits = jax.jit(seq_step)(seq[0].initial_carry(G * N), obs, jnp.ones(G, bool))
+    else:
+        carry, seq_logits = jnp.zeros(()), jnp.zeros(())
     t0 = time.time()
     for _ in range(100):
         key, k = jax.random.split(key)
-        obs, state, finished, fireworks, lives, deviations = turn(k, obs, state, finished, fireworks, lives,
-                                                                  deviations)
+        obs, state, finished, fireworks, lives, deviations, carry, seq_logits, overflow = turn(
+            k, obs, state, finished, fireworks, lives, deviations, carry, seq_logits)
+        assert int(overflow) == 0, "more searching games than slots: the games are not in lockstep"
         if bool(finished.all()):
             break
     score = np.asarray(jnp.where(lives == 0, 0.0, fireworks))
-    rec = {"blueprint": Path(args.blueprint).name, "players": env.num_agents, "all_search": args.all_search,
-           "mode": args.mode, "belief": args.belief, "K": args.K,
-           "delta": args.delta, "games": G, "mean_score": float(score.mean()),
+    rec = {"blueprint": Path(args.blueprint).name, "players": N, "all_search": args.all_search,
+           "mode": mode, "belief": args.belief, "K": args.K if mode != "none" else 0,
+           "delta": args.delta if mode != "none" else None, "games": G, "seed": args.seed,
+           "mean_score": float(score.mean()),
            "sem": float(score.std() / math.sqrt(G)), "perfect_rate": float((score == 25).mean()),
            "bomb_rate": float((score == 0).mean()), "strikes": float(np.asarray(3 - lives).mean()),
            "deviations_per_game": float(np.asarray(deviations).mean()), "unfinished": int((~finished).sum()),
@@ -244,7 +280,68 @@ def evaluate(args):
     print(json.dumps(rec), flush=True)
     if args.results:
         with open(args.results, "a") as f:
-            f.write(json.dumps(rec) + "\n")
+            f.write(json.dumps({**rec, "scores": score.astype(int).tolist()}) + "\n")
+
+
+def belief_nll(args):
+    """How likely each belief finds the true own hand, on the same states (greedy blueprint self-play): mean
+    -log q(true hand) over every agent at every turn, and over the acting agent only (what search uses)."""
+    from hanabirl.belief_seq import labels
+    from hanabirl.search import hand_log_prob_from
+    policy = Policy(args.blueprint)
+    env = make_env(policy.cfg)
+    sp = SelfPlay(env, policy, args.games)
+    hs, ncards, G, N = env.hand_size, env.num_colors * env.num_ranks, args.games, env.num_agents
+    play = jax.jit(lambda k, o, s: sp.step(policy.params, k, o, s, sp.blueprint_actions(policy.params, o, s)))
+    beliefs = {"clue": ("zero", None)}
+    for spec in args.belief:
+        name, path = spec.split("=")
+        beliefs[name] = ("seq", load_seq_belief(env, path)) if (Path(path) / "seq_belief.msgpack").exists() \
+            else ("ff", load_belief(env, path))
+    carries = {n: b[1][0].initial_carry(G * N) for n, b in beliefs.items() if b[0] == "seq"}
+
+    @jax.jit
+    def score(obs, state, carries, resets):
+        o = jnp.stack([obs[a] for a in env.agents], 1)  # [G, N, D]
+        count, know, hand = jax.vmap(lambda s: labels(env, s))(state)
+        actor, _ = jax.vmap(lambda s: actor_and_seat(env, s))(state)
+        is_actor = jnp.arange(N)[None] == actor[:, None]  # [G, N]
+        nll = lambda lg: jax.vmap(jax.vmap(hand_log_prob_from))(count, know, lg, hand)
+        out, new = {}, {}
+        for n, (kind, b) in beliefs.items():
+            if kind == "zero":
+                lg = jnp.zeros((G, N, hs, ncards))
+            elif kind == "ff":
+                lg = b[0].apply(b[1], o)
+            else:
+                r = jnp.broadcast_to(resets[:, None], (G, N)).reshape(1, G * N)
+                new[n], lg = b[0].apply(b[1], carries[n], o.reshape(1, G * N, -1), r)
+                lg = lg[0].reshape(G, N, hs, ncards)
+            lq, _, ok = nll(lg)
+            out[n] = (-jnp.where(ok, lq, 0.0).sum(), -jnp.where(ok & is_actor, lq, 0.0).sum(), ok.sum(),
+                      (ok & is_actor).sum())
+        return out, new
+
+    key = jax.random.PRNGKey(args.seed)
+    key, k0 = jax.random.split(key)
+    obs, state = sp.reset(k0)
+    resets = jnp.ones(G, bool)
+    tot = {n: np.zeros(4) for n in beliefs}
+    for step in range(args.steps):
+        out, carries = score(obs, state, carries, resets)
+        if step >= args.burn_in:
+            for n, v in out.items():
+                tot[n] += np.asarray([float(x) for x in v])
+        key, k = jax.random.split(key)
+        obs, state, _, resets = play(k, obs, state)
+    for n, (s_all, s_act, n_all, n_act) in tot.items():
+        rec = {"blueprint": Path(args.blueprint).name, "players": N, "belief": n, "path": dict(
+            s.split("=") for s in args.belief).get(n), "nll_all": s_all / n_all, "nll_actor": s_act / n_act,
+            "states_all": int(n_all), "states_actor": int(n_act)}
+        print(json.dumps(rec), flush=True)
+        if args.results:
+            with open(args.results, "a") as f:
+                f.write(json.dumps(rec) + "\n")
 
 
 def decisions(args):
@@ -510,8 +607,10 @@ def main():
     t.add_argument("--log-every", type=int, default=100)
     e = sub.add_parser("eval")
     e.add_argument("--blueprint", required=True)
-    e.add_argument("--mode", choices=("none", "clue") + MODES, required=True)
+    e.add_argument("--mode", choices=("none", "clue") + MODES + ("seq", "hand-oracle"), required=True,
+                   help="seq: a train-seq belief; hand-oracle: the searcher knows its own hand (a ceiling)")
     e.add_argument("--belief")
+    e.add_argument("--worlds", type=int, default=1024, help="sampled worlds evaluated at once (GPU memory)")
     e.add_argument("--K", type=int, default=16)
     e.add_argument("--delta", type=float, default=0.0, help="deviate from the blueprint only if Q gains more")
     e.add_argument("--all-search", action="store_true", help="every player searches (default: one per game)")
@@ -562,9 +661,18 @@ def main():
     dq.add_argument("--steps", type=int, default=60)
     dq.add_argument("--seed", type=int, default=2)
     dq.add_argument("--results")
+    bn = sub.add_parser("belief-nll", help="-log q(true hand) of several beliefs on the same states")
+    bn.add_argument("--blueprint", required=True)
+    bn.add_argument("--belief", nargs="+", required=True, help="label=directory (belief.msgpack or seq_belief.msgpack)")
+    bn.add_argument("--games", type=int, default=256)
+    bn.add_argument("--steps", type=int, default=400)
+    bn.add_argument("--burn-in", type=int, default=100, help="turns before measuring (games spread over turns)")
+    bn.add_argument("--seed", type=int, default=5)
+    bn.add_argument("--results")
     args = p.parse_args()
     {"train": train, "eval": evaluate, "decisions": decisions, "ceiling": ceiling,
-     "train-reweight": train_reweight, "train-seq": train_seq}[args.cmd](args)
+     "train-reweight": train_reweight, "train-seq": train_seq,
+     "belief-nll": belief_nll}[args.cmd](args)
 
 
 if __name__ == "__main__":
