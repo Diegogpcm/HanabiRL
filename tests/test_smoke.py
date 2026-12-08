@@ -31,14 +31,15 @@ def test_train_chunk_and_eval_run(network, hidden, other_play):
     assert np.asarray(finished).all()
 
 
-@pytest.mark.parametrize("network,other_play", [("lstm", False), ("lstm", True), ("transformer", False)])
+@pytest.mark.parametrize("network,other_play", [("lstm", False), ("lstm", True), ("transformer", False),
+                                                ("lstm2", False)])
 def test_recurrent_minibatch_replays_rollout(network, other_play):
     """With lr=0, the LSTM replayed over the stored sequences must reproduce the rollout's log-probs (KL 0):
     checks hidden-state resets at episode starts and the column minibatching from the rollout's initial state.
     The params are first trained at a high lr so the policy is far from uniform (else any state would pass)."""
     kw = dict(num_envs=8, num_steps=16, updates_per_chunk=5, num_minibatches=4, update_epochs=2,
-              hidden_sizes=(32, 32), network=network, ent_coef=0.0,
-              other_play=other_play, tf_heads=2, tf_window=4)
+              hidden_sizes=(32, 32), network=network.rstrip("2"), ent_coef=0.0,
+              other_play=other_play, tf_heads=2, tf_window=4, lstm_layers=2 if network == "lstm2" else 1)
     cfg_a = Config(total_timesteps=8 * 16 * 1000, lr=1e-2, anneal_lr=False, **kw)
     init_a, train_a = make_train(cfg_a)
     runner = init_a(jax.random.PRNGKey(0))

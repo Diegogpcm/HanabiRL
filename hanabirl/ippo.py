@@ -59,6 +59,7 @@ class Config:
     seed: int = 0
     network: str = "mlp"  # mlp | lstm | transformer (lstm: embed = hidden_sizes[0], LSTM and heads = hidden_sizes[-1];
     #                       transformer: width = hidden_sizes[-1])
+    lstm_layers: int = 1  # lstm: stacked LSTM layers
     tf_layers: int = 2  # transformer: blocks
     tf_heads: int = 4  # transformer: attention heads
     tf_window: int = 32  # transformer: past steps each step attends to (both seats step every turn)
@@ -133,8 +134,10 @@ class SeqModel:
                                               num_heads=cfg.tf_heads, window=cfg.tf_window)
             self.carry_shape = (sizes[-1], cfg.tf_layers, cfg.tf_window)
         elif self.recurrent:
-            self.net = ActorCriticLSTM(self.num_actions, embed_size=sizes[0], lstm_size=sizes[-1])
+            self.net = ActorCriticLSTM(self.num_actions, embed_size=sizes[0], lstm_size=sizes[-1],
+                                       lstm_layers=cfg.lstm_layers)
             self.carry_size = sizes[-1]
+            self.lstm_layers = cfg.lstm_layers
         else:
             self.net = ActorCritic(num_actions=self.num_actions, hidden_sizes=sizes)
             self.carry_size = 0
@@ -144,7 +147,8 @@ class SeqModel:
             d, layers, window = self.carry_shape
             return WindowedTransformer.initialize_carry(batch, d, layers, window)
         if self.recurrent:
-            return (jnp.zeros((batch, self.carry_size)), jnp.zeros((batch, self.carry_size)))
+            one = lambda: (jnp.zeros((batch, self.carry_size)), jnp.zeros((batch, self.carry_size)))
+            return one() if self.lstm_layers == 1 else tuple(one() for _ in range(self.lstm_layers))
         return jnp.zeros((batch, 0))
 
     def init(self, key):

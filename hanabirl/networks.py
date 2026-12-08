@@ -64,11 +64,19 @@ class ActorCriticLSTM(nn.Module):
     num_actions: int
     embed_size: int = 512
     lstm_size: int = 512
+    lstm_layers: int = 1  # stacked LSTMs; the carry is one (c, h) per layer when there are several
 
     @nn.compact
     def __call__(self, carry, obs, resets, legal):
         x = nn.relu(nn.Dense(self.embed_size, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="embed")(obs))
-        carry, h = ScannedLSTM(self.lstm_size, name="lstm")(carry, (x, resets))
+        if self.lstm_layers == 1:
+            carry, h = ScannedLSTM(self.lstm_size, name="lstm")(carry, (x, resets))
+        else:
+            new, h = [], x
+            for i, c in enumerate(carry):
+                c, h = ScannedLSTM(self.lstm_size, name="lstm" if i == 0 else f"lstm_{i}")(c, (h, resets))
+                new.append(c)
+            carry = tuple(new)
 
         pi = nn.relu(nn.Dense(self.lstm_size, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0), name="pi_0")(h))
         logits = nn.Dense(self.num_actions, kernel_init=orthogonal(0.01), bias_init=constant(0.0), name="pi_out")(pi)
